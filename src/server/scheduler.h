@@ -166,6 +166,20 @@ struct PoolStatus {
   uint32_t pages = 0, free = 0, borrowed = 0, ceiling = 0, page_positions = 0;
 };
 
+// One slot holding a request as of the last tick (slot_views()), in slot order: the engine's slot index, the card
+// serving it, whether its occupant is decoding (false while prefilling), the context positions it holds, the slot's
+// length, the ids its occupant has passed to on_token, and the occupant's grant generation - a new grant on the slot
+// (a second request after the first ends) bumps it, which resets a client's per-slot rate.
+struct SlotView {
+  int slot = -1;
+  int card = 0;
+  bool decoding = false;
+  uint32_t pos = 0;
+  uint32_t max_pos = 0;
+  uint32_t tokens = 0;
+  uint64_t seq = 0;
+};
+
 struct Finish {
   enum Reason { Stop, Length, Cancelled, Error } reason = Length;
   std::string error;             // Error only
@@ -177,6 +191,7 @@ struct Finish {
   // speculative iterations, drafts asked for, drafts kept (consumed ids only).
   uint32_t spec_iters = 0, spec_drafted = 0, spec_accepted = 0;
   SessionLookupCounts session_lookup;
+  uint64_t seq = 0;                 // the grant generation the request ran under (Scheduler::grant); 0: never granted
 };
 
 struct SchedRequest {
@@ -240,6 +255,7 @@ class Job {
   // Tick thread only.
   State state = State::Waiting;
   int slot = -1;
+  uint64_t seq = 0;        // the grant generation (Scheduler::grant); carried to the server's Finish
   uint32_t max_tokens = 0;
   uint32_t prefilled = 0;    // prompt ids the slot holds
   uint32_t steps = 0;        // decode steps taken (the EOS that ends it included)
@@ -409,6 +425,8 @@ class Scheduler {
   double kv_usage() const;
   // Thread-safe, with SchedulerOptions::pool_status (else all 0).
   PoolStatus pool_status() const;
+  // Thread-safe: the slots holding a request as of the last tick, in slot order (empty when none holds one).
+  std::vector<SlotView> slot_views() const;
   // The seconds until a held burst is admitted; < 0 when nothing is held.
   double hold_remaining() const;
   // The server's requests received and not yet submitted: +1 on receipt, -1 once submitted or refused. An idle
@@ -449,6 +467,7 @@ class Scheduler {
   void finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error = {});
   void publish_kv_usage();     // tick thread: kv_usage()'s value
   void publish_pool_status();  // tick thread: pool_status()'s value
+  void publish_slot_views();   // tick thread: slot_views()'s value
   int pick_slot(const Job& job, int avoid = -1, int only = -1) const;   // -1: no free slot the prompt fits
   // several pairs (BatchEngineIface::pairs): what a slot's request counts against, where a new request queues
   uint32_t pair_of(uint32_t slot) const;

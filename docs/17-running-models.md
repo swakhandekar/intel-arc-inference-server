@@ -440,6 +440,30 @@ The spans reuse the times `/metrics` takes; a request's spans are queued when it
 sends them. A collector that falls behind fills the queue (4096 spans): further requests' spans are dropped and counted
 in `b70:trace_spans_dropped_total`; an export that fails is said once on the log, and again when the collector answers.
 
+### Monitor
+
+`GET /v1/telemetry` returns the server's state as one JSON object, with no flag: the model, version and mode, the
+slots holding a request against the total, the KV page usage, each such slot's state, position, token count and
+generation sequence, the last 16 finished requests with their token counts, time to the first id and rates, and the
+lifetime counters - prompt and generation tokens, the finish reasons, prefix cache queries and hits, speculative
+drafts and acceptances. With `--api-keys` the route needs the key, like the other `/v1` routes.
+
+`tools/monitor/monitor.py` reads it and draws a full-screen dashboard, refreshed every second:
+
+```sh
+python tools/monitor/monitor.py --url http://127.0.0.1:8000
+```
+
+- `--url URL` the server's base address, default `http://127.0.0.1:8000`
+- `--api-key KEY` the bearer token when the server requires one; `B70_API_KEY` is the default
+- `--interval SECONDS` the seconds between samples, default 1
+- `--once` print one snapshot and exit
+- `--json` print the endpoint's object verbatim
+- `q` quits the screen, `r` refreshes it now
+
+The screen's rates are the deltas between two samples over the time between them. A slot whose generation restarted
+shows `--` until its next full window of tokens, and a measurement that has not happened prints `--`.
+
 ### Switching settings without a reload
 
 `POST /v1/control/reconfigure` switches the settings that only change how the loaded model runs, like

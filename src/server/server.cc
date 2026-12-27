@@ -151,6 +151,7 @@ constexpr const char* kReconfigureRoute = "/v1/control/reconfigure";
 constexpr const char* kResetRoute = "/v1/control/reset";
 constexpr const char* kMetricsRoute = "/metrics";   // --metrics only
 constexpr const char* kStatusRoute = "/v1/status";
+constexpr const char* kTelemetryRoute = "/v1/telemetry";
 
 // GET /version: the project's version (CMake's project(VERSION)), the same before and after the load.
 void version_route(httplib::Server& svr) {
@@ -206,6 +207,7 @@ LoadingListener::LoadingListener(const Options& opts) : impl_(std::make_unique<I
   impl_->svr.Get(kModelsRoute, loading);
   impl_->svr.Get(kModelRoute, loading);
   impl_->svr.Get(kStatusRoute, loading);
+  impl_->svr.Get(kTelemetryRoute, loading);
   for (const char* route : {kHealthRoute, kReadyRoute})
     impl_->svr.Get(route, [](const httplib::Request&, httplib::Response& response) {
       response.status = 503;
@@ -310,8 +312,21 @@ struct Server::Impl {
   uint32_t full_fails = 0;
   uint64_t full_refused = 0;   // common::refused_count() at the last one
   double full_at = 0;          // when the last one failed
-  std::unique_ptr<Metrics> metrics;   // --metrics (null: off)
+  std::unique_ptr<Metrics> metrics;   // the cumulative counters (GET /metrics' route only with --metrics)
   std::unique_ptr<Tracer> tracer;     // --metrics --otlp-traces-endpoint (null: off)
+  // GET /v1/telemetry: the requests that ended most recently, newest last - meter() writes one record per finished
+  // request, the telemetry handler reads the ring (its own mutex: written on request completion, read by any thread).
+  struct RecentRequest {
+    uint64_t seq = 0;
+    int slot = -1;
+    std::string reason;   // vLLM's: stop, length, abort, error or repetition
+    uint32_t prompt_tokens = 0, completion_tokens = 0, cached_tokens = 0;
+    double first_s = 0, decode_s = 0, gen_tps = 0;
+    uint32_t spec_drafted = 0, spec_accepted = 0;
+  };
+  static constexpr size_t kRecent = 16;
+  std::mutex ring_mutex;
+  std::deque<RecentRequest> recent;
   std::string fingerprint;            // system_fingerprint(opts_.fingerprint_setup); empty: none
   // The Messages API's thinking signatures (Options::thinking_dir) and the model they are bound to: the export's digest
   // from the fingerprint's setup (a reconfigure leaves it), else the served name.
@@ -474,10 +489,73 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
                     {"ceiling", pool.ceiling}, {"page_positions", pool.page_positions}};
     response.set_content(j.dump(), "application/json");
   });
+  // GET /v1/telemetry: what the monitor (tools/monitor) shows - the identity, the queue and the KV pools as of the
+  // scheduler's last tick, the slots holding a request, the requests that ended most recently and the cumulative
+  // counters. The queue reads as /v1/status does: a control route's turn may be swapping the scheduler, then the
+  // figures are the empty ones.
+  impl_->svr.Get(kTelemetryRoute, [this](const httplib::Request&, httplib::Response& response) {
+    size_t running = 0, waiting = 0;
+    PoolStatus pool;
+    std::vector<SlotView> views;
+    double kv_usage = 0.0;
+    {
+      std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      if (impl_->batch) {
+        if (!impl_->turn) {   // a control route's turn may be swapping the scheduler
+          running = impl_->sched->active();
+          waiting = impl_->sched->waiting();
+          pool = impl_->sched->pool_status();
+          views = impl_->sched->slot_views();
+          kv_usage = impl_->sched->kv_usage();
+        }
+      } else {
+        running = impl_->next_ticket != impl_->serving ? 1 : 0;
+        waiting = impl_->waiting;
+        kv_usage = impl_->metrics->kv_usage();
+      }
+    }
+    nlohmann::json j{{"model", opts_.served_model},
+                     {"version", B70_VERSION},
+                     {"mode", mode_of(opts_.parallel_desc)},
+                     {"slots", size_t(impl_->batch ? impl_->batch->slots() : 1)},
+                     {"max_len", size_t(impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len())},
+                     {"running", running},
+                     {"waiting", waiting},
+                     {"kv_usage", kv_usage},
+                     {"kv_pool", {{"pages", pool.pages}, {"free", pool.free}, {"borrowed", pool.borrowed},
+                                  {"ceiling", pool.ceiling}, {"page_positions", pool.page_positions}}},
+                     {"slot_rows", nlohmann::json::array()},
+                     {"recent", nlohmann::json::array()}};
+    for (const SlotView& v : views)
+      j["slot_rows"].push_back({{"slot", v.slot}, {"card", v.card}, {"state", v.decoding ? "decoding" : "prefilling"},
+                                {"pos", v.pos}, {"max_pos", v.max_pos}, {"tokens", v.tokens}, {"seq", v.seq}});
+    {
+      std::lock_guard<std::mutex> lock(impl_->ring_mutex);
+      for (const Impl::RecentRequest& rec : impl_->recent)
+        j["recent"].push_back({{"seq", rec.seq}, {"slot", rec.slot}, {"reason", rec.reason},
+                               {"prompt_tokens", rec.prompt_tokens}, {"completion_tokens", rec.completion_tokens},
+                               {"cached_tokens", rec.cached_tokens}, {"first_s", rec.first_s},
+                               {"decode_s", rec.decode_s}, {"gen_tps", rec.gen_tps},
+                               {"spec_drafted", rec.spec_drafted}, {"spec_accepted", rec.spec_accepted}});
+    }
+    const Counters c = impl_->metrics->counters();
+    nlohmann::json finished;
+    for (size_t i = 0; i < std::size(kFinishedReasons); ++i) finished[kFinishedReasons[i]] = c.finished[i];
+    j["totals"] = {{"prompt_tokens", c.prompt_tokens},
+                   {"generation_tokens", c.generation_tokens},
+                   {"finished", finished},
+                   {"prefix_queries", c.prefix_queries},
+                   {"prefix_hits", c.prefix_hits},
+                   {"spec_drafts", c.spec_drafts},
+                   {"spec_accepted", c.spec_accepted}};
+    response.set_content(j.dump(), "application/json");
+  });
+  // the cumulative counters are recorded whatever --metrics says (GET /v1/telemetry reads them; relaxed atomics, and
+  // construction has no side effects), but the route and the exporter stay behind the flag.
+  impl_->metrics = std::make_unique<Metrics>(opts_.served_model,
+                                             impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len(),
+                                             opts_.parallel_desc, opts_.api_keys && opts_.api_keys->named());
   if (opts_.metrics) {
-    impl_->metrics = std::make_unique<Metrics>(opts_.served_model,
-                                               impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len(),
-                                               opts_.parallel_desc, opts_.api_keys && opts_.api_keys->named());
     if (!opts_.otlp_traces_endpoint.empty())
       impl_->tracer = std::make_unique<Tracer>(opts_.otlp_traces_endpoint, opts_.otlp_queue_spans);
     impl_->svr.Get(kMetricsRoute, [this](const httplib::Request&, httplib::Response& response) {
@@ -566,7 +644,7 @@ void Server::start_scheduler(bool restart) {
   so.dflash_first_match = opts_.spec_dflash_first_match;
   so.dflash_lookup_deal = opts_.spec_dflash_deal;
   so.step_k = impl_->step_k;
-  so.kv_usage = opts_.metrics;
+  so.kv_usage = true;      // GET /v1/telemetry's kv_usage
   so.pool_status = true;   // GET /v1/status
   so.media_held = restart && opts_.vision != nullptr;
   if (opts_.prefix_cache_bytes != 0) {
@@ -2031,7 +2109,6 @@ void Server::log_request(const Request& r, const std::string& body, double t_sta
 
 void Server::meter(const Request& r, double t_start, const Outcome& outcome) {
   Metrics* const m = impl_->metrics.get();
-  if (m == nullptr) return;
   Metrics::Request q;
   // vLLM's reasons: a cancel is an abort, the loop guard's stop in the answer a repetition, tool calls a stop
   const bool loop = std::any_of(outcome.guard_notes.begin(), outcome.guard_notes.end(),
@@ -2050,12 +2127,32 @@ void Server::meter(const Request& r, double t_start, const Outcome& outcome) {
   q.key = key_name(r);
   m->finished(q);
   if (!impl_->batch) m->set_kv_usage(0);
+  // the telemetry ring: one record per finished request, its speeds as log_request's (the times over arrival and the
+  // first token)
+  {
+    const double t_first = outcome.t_first_token == 0 ? t_start : outcome.t_first_token;
+    const size_t prompt = outcome.prompt_ids.size(), out = outcome.out_ids.size();
+    Impl::RecentRequest rec;
+    rec.seq = outcome.seq;
+    rec.slot = outcome.slot;
+    rec.reason = q.reason;
+    rec.prompt_tokens = q.prompt_tokens;
+    rec.completion_tokens = q.generation_tokens;
+    rec.cached_tokens = std::min<size_t>(q.cached_tokens, prompt);
+    rec.first_s = t_first - t_start;
+    rec.decode_s = q.finished - t_first;
+    rec.gen_tps = (out > 1 && rec.decode_s > 0) ? double(out - 1) / rec.decode_s : 0;
+    rec.spec_drafted = outcome.spec_drafted;
+    rec.spec_accepted = outcome.spec_accepted;
+    std::lock_guard<std::mutex> lock(impl_->ring_mutex);
+    impl_->recent.push_back(std::move(rec));
+    if (impl_->recent.size() > Impl::kRecent) impl_->recent.pop_front();
+  }
   if (impl_->tracer) trace(r, q, &outcome, nullptr);
 }
 
 void Server::meter_failed(const Request& r, double t_start, bool gone, const char* error) {
   if (!gone) note_failed(r, t_start);
-  if (!impl_->metrics) return;
   impl_->metrics->failed(gone ? "abort" : "error", key_name(r));
   if (!impl_->batch) impl_->metrics->set_kv_usage(0);
   if (impl_->tracer) {
@@ -3136,6 +3233,7 @@ Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const
   if (fin.reason == Finish::Error) throw std::runtime_error(fin.error);
   if (!run->error.empty()) throw std::runtime_error(run->error);
   run->out.slot = fin.slot;
+  run->out.seq = fin.seq;
   return std::move(run->out);
 }
 

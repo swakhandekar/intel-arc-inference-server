@@ -237,4 +237,21 @@ std::string Metrics::text(const State& s, std::optional<uint64_t> trace_spans_dr
   return out;
 }
 
+Counters Metrics::counters() const {
+  Counters c;
+  // the lock is held across the reads: series_ only grows under it, and every read is a relaxed atomic
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const auto& entry : series_) {
+    const Series& s = *entry.second;
+    c.prompt_tokens += s.prompt_tokens.get();
+    c.generation_tokens += s.generation_tokens.get();
+    for (size_t i = 0; i < std::size(kFinishedReasons); ++i) c.finished[i] += s.success.by[i].get();
+    c.prefix_queries += s.prefix_queries.get();
+    c.prefix_hits += s.prefix_hits.get();
+    c.spec_drafts += s.draft_tokens.get();
+    c.spec_accepted += s.accepted.get();
+  }
+  return c;
+}
+
 }  // namespace server

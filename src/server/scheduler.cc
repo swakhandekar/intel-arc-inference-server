@@ -351,6 +351,8 @@ struct Scheduler::Impl {
   PoolStatus pool_status;                     // SchedulerOptions::pool_status: written by the tick thread under mu
   double pool_status_at = -1;                 // ... when (now()): every 0.1 s at most (a replica card's figures wait
                                               // for its thread)
+  std::vector<SlotView> views;                // slot_views()'s value: written by the tick thread under mu
+  uint64_t next_seq = 0;                      // mu: bumped at each grant, stored on the granted job
 };
 
 struct Scheduler::PrefillCall {
@@ -534,6 +536,11 @@ PoolStatus Scheduler::pool_status() const {
   return impl_->pool_status;
 }
 
+std::vector<SlotView> Scheduler::slot_views() const {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->views;
+}
+
 void Scheduler::publish_pool_status() {
   PoolStatus st;
   std::set<uint32_t> groups;   // a pool shared by several cards counted once
@@ -547,6 +554,19 @@ void Scheduler::publish_pool_status() {
   }
   std::lock_guard<std::mutex> lock(impl_->mu);
   impl_->pool_status = st;
+}
+
+void Scheduler::publish_slot_views() {
+  std::vector<SlotView> views;
+  for (uint32_t s = 0; s < impl_->n_slots; ++s) {
+    const std::shared_ptr<Job> j = impl_->slots[s];
+    if (!j) continue;
+    views.push_back(SlotView{.slot = static_cast<int>(s), .card = static_cast<int>(impl_->slot_card[s]),
+                             .decoding = j->state == Job::State::Decoding, .pos = engine_.pos(s),
+                             .max_pos = impl_->slot_len[s], .tokens = j->fin.completion_tokens, .seq = j->seq});
+  }
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->views = views;
 }
 
 void Scheduler::publish_kv_usage() {
@@ -683,6 +703,8 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     ++impl_->active;
+    job->seq = ++impl_->next_seq;
+    job->fin.seq = job->seq;
   }
   impl_->slots[slot] = job;
   job->slot = static_cast<int>(slot);
@@ -2221,6 +2243,7 @@ bool Scheduler::tick() {
     publish_pool_status();
     impl_->pool_status_at = now();
   }
+  publish_slot_views();
   if (common::round_parts) {
     if (stepped) std::print(stderr, "step log: {}\n", common::round_parts->end(decoding));
     else common::round_parts->stop();

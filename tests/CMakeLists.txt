@@ -369,6 +369,13 @@ target_include_directories(metrics_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_
 target_link_libraries(metrics_test PRIVATE b70_server)
 add_test(NAME metrics_test COMMAND metrics_test)
 
+# GET /v1/telemetry: the identity, the queue and the KV pools, the slots holding a request, the recent requests and
+# the cumulative counters; the route exists without --metrics. Host only.
+add_executable(telemetry_test server/telemetry_test.cc)
+target_include_directories(telemetry_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(telemetry_test PRIVATE b70_server)
+add_test(NAME telemetry_test COMMAND telemetry_test)
+
 # b70-serve --metrics --otlp-traces-endpoint: a collector stub in the test receives each request's spans (the
 # traceparent header's parent kept, the queue / prompt / decode spans and their attributes); no exporter thread without
 # the endpoint, the endpoint refused without --metrics, the drop counter while the stub stalls. Host only.
@@ -6754,6 +6761,9 @@ set_tests_properties(cpu_expert_q4_test PROPERTIES LABELS cpu TIMEOUT 600)
 # its table on canned responses. Host only.
 add_test(NAME served_bench_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/bench/test_served_bench.py)
 add_test(NAME readme_cells_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/docs/test_readme_cells.py)
+# tools/monitor/monitor.py (the telemetry dashboard): its rate math over counter deltas, the per-slot rate reset on a
+# new generation, the sparkline scaling and the rendered lines. Host only.
+add_test(NAME monitor_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/monitor/test_monitor.py)
 # host: image decoding and preprocessing for the vision tower (src/vision) against transformers' Qwen2VLImageProcessor,
 # from the fixtures tools/oracle/qwen4_image_fixtures.py wrote: smart_resize sweep, every fixture bit-exact (JPEG decode
 # within a few levels), digest, data URLs, refusals, truncated and garbled inputs.
@@ -6984,7 +6994,7 @@ set(B70_HOST_TESTS
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
   kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_elastic_test kv_pool_test lm_head_int8_test
   lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
-  moe_ref_test mtp_lookup_server_test mtp_server_test muse15_repack_test muse15_test muse_fq4_fixture_test
+  moe_ref_test monitor_test mtp_lookup_server_test mtp_server_test muse15_repack_test muse15_test muse_fq4_fixture_test
   muse_plan_test muse_server_test muse15_tokenizer_test template_muse15_test
   no_truncation_test openai_test chat_history_test grammar_bounds_test
   pcie_link_test pf_moe_ref_test
@@ -6997,7 +7007,7 @@ set(B70_HOST_TESTS
   replica_server_test round_parts_test safetensors_test sampling_test scheduler_test served_bench_test session_lookup_test
   session_record_test session_store_build_test session_store_test spec_accept_test spec_judge_test step_k_test
   structured_output_test
-  tap_mean_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
+  tap_mean_test telemetry_test template_inkling2_test template_kolibri_test toolcall_inkling2_test toolcall_kolibri_test
   toolcall_test trace_test tp_crossing_protocol_test tp_desc_test tp_plan_test tp_protocol_test tp_shapes_test tp_slice_test
   tp_wire_bf16_test trained_context_test update_check_test variant_names_test verify_attn_test verify_m8_names_test
   vram_bars_test vision_protocol_test vision_sidecar_test vision_spawn_test weights_cache_test

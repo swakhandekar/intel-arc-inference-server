@@ -270,6 +270,7 @@ class Server {
     PrefixSession::Report prefix;
     int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
     double t_granted = 0;  // the scheduler granted it a slot (steady seconds; 0 on the serial path or never granted)
+    uint64_t seq = 0;      // the scheduler's grant generation the request ran under (0 on the serial path)
     SessionLookupCounts session_lookup;
     // --metrics: the request's speculative iterations, their drafted ids and the drafts kept (its trace's decode span).
     uint32_t spec_rounds = 0, spec_drafted = 0, spec_accepted = 0;
