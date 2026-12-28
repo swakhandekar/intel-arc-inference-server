@@ -742,7 +742,7 @@ bool Server::listen() {
                opts_.host.c_str(), impl_->port, opts_.served_model.c_str(),
                opts_.parallel_desc.empty() ? "" : "; parallel ", opts_.parallel_desc.c_str(), spec.c_str(),
                ctx.c_str(), prefix.c_str());
-    if (impl_->metrics)
+    if (opts_.metrics)
       std::print(stderr, "metrics: http://{}:{:d}{} (vLLM metric names; vLLM's Grafana dashboard works as is: {})\n",
                  opts_.host, impl_->port, kMetricsRoute, kVllmDashboard);
     if (impl_->tracer)
