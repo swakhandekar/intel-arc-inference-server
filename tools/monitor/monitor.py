@@ -8,13 +8,13 @@ Usage:
   python tools/monitor/monitor.py --url http://127.0.0.1:8080 --json
   python tools/monitor/monitor.py --url http://127.0.0.1:8080 --api-key sk-...
 
-The screen shows the model and version, the server's state, a panel grid with the live
-output rate, the KV pool, the prefix cache and the speculative acceptances, the slots
-decoding against the total, the recent requests with their token counts and rates, and
-the lifetime totals. Rates come from deltas between consecutive samples, divided by the
-real time between them; a slot whose generation restarted (its seq changed) shows "--"
-until its next full window of tokens. A measurement that has not happened yet prints
-"--".
+The screen shows the model and version, the server's state, a panel grid with the output
+and prefill rates (the output's with its history), the KV pool, the slots, the prefix cache
+and the speculative acceptances, the context fill, each with a bar; below them the live
+slots and the recent requests with their token counts and rates, then the lifetime totals.
+Rates come from deltas between consecutive samples, divided by the real time between them; a
+slot whose generation restarted (its seq changed) shows "--" until its next full window of
+tokens. A measurement that has not happened yet prints "--".
 
 Keys: q quit, r refresh now, Space freeze.
 """
