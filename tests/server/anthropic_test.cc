@@ -29,6 +29,7 @@
 #include "check.h"
 #include "server/anthropic.h"
 #include "server/chat_qwen4.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 #include "server/thinking_sign.h"
@@ -344,7 +345,7 @@ struct ReasoningTemplate : MockTemplate {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& thinking_dir = "") : options(make_options(thinking_dir)), server({tok, tmpl, engine}, options) {
+  explicit Fixture(const std::string& thinking_dir = "") : options(make_options(thinking_dir)), server({tok, tmpl, engine}, options, &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -361,6 +362,7 @@ struct Fixture {
   MockTok tok;
   ReasoningTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Options options;
   server::Server server;
   std::vector<uint32_t> tool_script;

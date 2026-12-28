@@ -19,7 +19,7 @@ l0::Kernel& KernelCache::load(const std::string& variant, const char* entry) {
   auto m = modules_.find(variant);
   if (m == modules_.end()) {
     try {
-      m = modules_.emplace(variant, std::make_unique<l0::Module>(ctx_, kernels::path(variant)))
+      m = modules_.emplace(variant, ctx_.module(kernels::path(variant)))
               .first;
     } catch (const std::exception& e) {
       // The variant name IS the file name (`kernels::path`), so a missing

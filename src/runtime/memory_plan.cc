@@ -74,6 +74,11 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
   p.deep = es.gdn_pend + es.gdn_x + es.conv_x;
   // and the verify lists' head choice word, and the MTP head's snapshot staging (one for every sequence)
   p.decode_state += p.deep + es.head_gate + es.snap_stage;
+  // one sequence's row lists beside a drafter (draft trees): their Control, tables and page table
+  if (drafter.on() && EngineDims::deferred(desc)) {
+    p.slot_state = SlotDims::sizes(desc, 1, false, kv_pages(max_len)).total();
+    p.decode_state += p.slot_state;
+  }
   // the engine's side of a drafter - its slots or snapshot staging (EngineSizes::df_slots), and the prefill's tap
   // staging.
   if (drafter.on()) {
@@ -178,6 +183,7 @@ MemoryPlan plan_sequences(const model::ModelDesc& desc, uint32_t positions, uint
   }
   // the further sequences' GDN state: MtpBuffers' with MTP off the pending rows, else SlotBuffers' one each
   const bool pending = EngineDims::deferred(desc);
+  p.decode_state -= p.slot_state;   // one sequence's
   p.slot_state = SlotDims::sizes(desc, seqs, mtp && !pending, table_pages).total();
   if (seqs > 1 && p.drafter_slots != 0) {   // several sequences beside a drafter hold neither
     p.decode_state -= p.drafter_slots;

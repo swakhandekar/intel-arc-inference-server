@@ -217,7 +217,7 @@ void test_card_failure() {
   drain(s);
   CHECK_EQ(b.fin.reason, Finish::Error);
   CHECK(b.fin.error.find("device lost") != std::string::npos);
-  CHECK_EQ(b.ids.size(), size_t(3));
+  CHECK_EQ(b.ids.size(), size_t(4));   // the fourth step's id was out with the third
   CHECK_EQ(a.fin.reason, Finish::Length);
   CHECK(a.ids == alone(P(3, 9), 20));
   // Card 1 serves again after a reset.
@@ -744,7 +744,7 @@ void test_slots_row_failure() {
   CHECK_EQ(c.fin.slot, 1);
   CHECK_EQ(c.fin.reason, Finish::Error);
   CHECK(c.fin.error.find("device lost") != std::string::npos);
-  CHECK_EQ(c.ids.size(), size_t(3));
+  CHECK_EQ(c.ids.size(), size_t(4));   // the fourth step's id was out with the third
   CHECK_EQ(a.fin.reason, Finish::Length);
   CHECK_EQ(b.fin.reason, Finish::Length);
   CHECK(a.ids == alone(P(51, 9), 20));

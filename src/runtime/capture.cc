@@ -1,9 +1,11 @@
 #include "runtime/capture.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,7 @@
 #include "runtime/control.h"
 #include "runtime/gemv_kind.h"
 #include "runtime/tp_names.h"
+#include "runtime/tp_protocol.h"
 #include "runtime/verify_attn.h"
 #include "kernels/batch_kernels.h"
 #include "runtime/batch_rows.h"
@@ -101,6 +104,7 @@ static_assert(kKvPage == kernels::kKvPage, "the KV page: runtime/buffer_sizes.h 
 // capture. The caller sets `Control::n_active` = M and `cur_token[0..M)`.
 
 constexpr size_t kBf16 = 2, kFp32 = 4;
+constexpr const char* kTreeForm = "_TREE";   // what a list of draft trees' kernels add to the chain list's names
 
 // --- work-group sizes, one per kernel, from each kernel's own contract -------
 constexpr uint32_t kWgEmbed = 256;    // embed_gather.cl WG_EMBED
@@ -721,6 +725,11 @@ class Capture {
                 (br_->pend && kernels::gdn_defer_built(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)),
             "a row list past " + std::to_string(DecodeScratchDims::kM) +
                 " rows needs the deferred delta-net rows (Qwen3.8's shapes)");
+    if (br_->tree)
+      require(rows_dpas() && br_->pend && !mtp_ && br_->tree_x && rows_trees_built(d_, kv8_) &&
+                  (kCapM == DecodeScratchDims::kM || kCapM == DecodeScratchDims::kWideM ||
+                   kCapM == DecodeScratchDims::kWideRowsM),
+              "a list of draft trees: 8, 16 or 32 rows on DPAS with the pending rows, no MTP head, and its kernels");
     if (!mtp_) return;
     // The head's KV fill: its buffers in the main cache's form and length, its table and Control, the gather.
     require(m_.mtp != nullptr, "a row list with the head needs the loaded MTP head");
@@ -822,7 +831,7 @@ class Capture {
   void gdn_step_rows(uint32_t layer, uint32_t g) {
     const bool wide = kCapM > DecodeScratchDims::kM;
     if (wide) {   // the 16- and 32-row build's prep launch first (gdn_step.cl, GDN_PREP), its words after the qkv rows
-      l0::Kernel& p = kernel(kernels::gdn_rows_prep_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
+      l0::Kernel& p = kernel(kernels::gdn_rows_prep_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads) + rows_form(),
                              "gdn_rows_prep", kWgGdn);
       p.arg_ptr(0, ctrl());
       p.arg_ptr(1, b_.partials.ptr());
@@ -833,13 +842,14 @@ class Capture {
                        size_t(g) * conv_ring_stride());
       p.arg_ptr(6, br_->rows);
       p.arg_ptr(7, gdn_prep());
+      if (br_->tree) p.arg_ptr(8, br_->tree);
       launch(p, d_.gdn_k_heads, DecodeScratchDims::kWideRowsM);
     }
     const std::string v = kernels::gdn_step_rows_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads);
-    l0::Kernel& k = kernel(wide ? kernels::gdn_step_rows_wide_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)
-                           : br_->pend ? kernels::gdn_step_rows_defer_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads,
-                                                                              d_.gdn_v_heads)
-                                       : v,
+    l0::Kernel& k = kernel((wide ? kernels::gdn_step_rows_wide_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)
+                            : br_->pend ? kernels::gdn_step_rows_defer_variant(kCapM, d_.gdn_layers, d_.gdn_k_heads,
+                                                                               d_.gdn_v_heads)
+                                        : v) + rows_form(),
                            "gdn_step", kWgGdn);
     k.arg_ptr(0, ctrl());
     k.arg_ptr(1, b_.partials.ptr());
@@ -858,6 +868,10 @@ class Capture {
       k.arg_ptr(10, static_cast<uint8_t*>(br_->pend) +
                         size_t(g) * kernels::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads));
     if (wide) k.arg_ptr(11, gdn_prep());   // the prep launch's words (above)
+    if (br_->tree) {
+      k.arg_ptr(wide ? 12 : 11, br_->tree_x);
+      k.arg_ptr(wide ? 13 : 12, br_->tree);
+    }
     launch(k, d_.gdn_v_heads, wide || br_->pend ? gdn_defer_chunks(d_.gdn_v_heads) : kGdnStateChunks,
            wide ? br_->seqs : 1);
   }
@@ -909,6 +923,7 @@ class Capture {
   // attn_verify_dpas's row build (rows_dpas): a run of up to 8 rows a work-group, grid (kv heads, blocks, sequences) -
   // each run bitwise the one-sequence DPAS verify of its rows - writing the groups' partials, the padding rows' too
   // (attn_verify_dpas.cl, BATCH_ROWS).
+  std::string rows_form() const { return br_->tree ? kTreeForm : ""; }
   bool rows_dpas() const { return rows() && (kCapM > DecodeScratchDims::kM || br_->dpas); }
   // the row lists' key blocks a run (BatchRowsBind::attn_blocks); every other list kAttnV2Blocks.
   uint32_t rows_blocks() const {
@@ -929,7 +944,7 @@ class Capture {
     if (rows_dpas()) {
       require(mh == DecodeScratchDims::kM, "the row lists' DPAS attention writes groups of 8 rows");
       l0::Kernel& k = kernel(kernels::kv_paged(kernels::attn_verify_dpas_rows_variant(T, kv8_, d_.fa_q_heads,
-                                                                                      d_.fa_kv_heads)),
+                                                                                      d_.fa_kv_heads)) + rows_form(),
                              kv8_ ? "attn_verify_dpas_kv8" : "attn_verify_dpas", 0);
       ze_kernel_properties_t p{};
       p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
@@ -945,8 +960,11 @@ class Capture {
       if (kv8_) k.arg_ptr(i++, kv.vs);
       k.arg_ptr(i++, b_.attn_part.ptr());
       k.arg_ptr(i++, rows_table());
-      k.arg_ptr(i, sb_.pages);
-      launch(k, d_.fa_kv_heads, T, br_->seqs);
+      k.arg_ptr(i++, sb_.pages);
+      if (br_->tree) k.arg_ptr(i, br_->tree);
+      // a request of more than 8 rows, which only a tree has, is two runs
+      const uint32_t runs = br_->tree ? std::min(kCapM, br_->seqs + kCapM / DecodeScratchDims::kM - 1) : br_->seqs;
+      launch(k, d_.fa_kv_heads, T, runs);
     }
     const auto table = [&](uint32_t r0) { return static_cast<uint8_t*>(rows_table()) + size_t(r0) * kBatchRowWords * 4; };
     const auto part = [&](uint32_t r0) {
@@ -1042,7 +1060,7 @@ class Capture {
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
       it = step_.modules
-               .emplace(variant, std::make_unique<l0::Module>(ctx_, kernels::path(variant)))
+               .emplace(variant, ctx_.module(kernels::path(variant)))
                .first;
     step_.kernels.push_back(std::make_unique<l0::Kernel>(*it->second, entry));
     l0::Kernel& k = *step_.kernels.back();
@@ -1307,7 +1325,7 @@ class Capture {
     k.arg_ptr(3, b_.norm_sumsq.ptr());
     k.arg_ptr(4, tp_->fold_ctr);
     k.arg_ptr(5, tp_->state);
-    k.arg(6, tp_->spin_limit);
+    k.arg(6, tp::spin_rounds(tp::flag_wait(kCapM), tp_->spin_limit));
     launch(k, DecodeBuffers::kNormGroups, kCapM);
   }
   // a list past the 8-row landing crosses on the 32-row one (TpLink's landing and counters are then those), its wire
@@ -1321,7 +1339,7 @@ class Capture {
   }
   void check_tp() {
     require(tp_ != nullptr && tp_->peer_land && tp_->land && tp_->send_ctr && tp_->fold_ctr && tp_->state &&
-                (!tp_->folded || tp_->own) && tp_->spin_limit != 0 && tp_->rank < model::kTpSize,
+                (!tp_->folded || tp_->own) && tp_->rank < model::kTpSize,
             "a TP list needs both landing buffers, the counters, the state words, the spin bound (and the folded "
             "row for the folded form)");
     // a tap verify list and a row list take per-launch events (the crossings' share).
@@ -2209,6 +2227,28 @@ size_t decode_launches(const model::ModelDesc& d) {
 size_t verify_launches(const model::ModelDesc& d) { return decode_launches(d) + 8; }
 
 // the row list - the decode list, and with the head its KV fill plus the gather (capture.h, build_rows).
+std::vector<std::string> rows_tree_names(const model::ModelDesc& d, bool kv8) {
+  std::vector<std::string> names = {
+      kernels::kv_paged(kernels::attn_verify_dpas_rows_variant(kPoolAttnBlocks, kv8, d.fa_q_heads, d.fa_kv_heads)),
+      kernels::gdn_rows_prep_variant(d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads),
+      kernels::gdn_step_rows_wide_variant(d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads),
+      kernels::gdn_step_rows_defer_variant(DecodeScratchDims::kM, d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads)};
+  for (std::string& n : names) n += kTreeForm;
+  return names;
+}
+
+bool rows_trees_built(const model::ModelDesc& d, bool kv8) {
+  return kernels::gdn_defer_built(d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads) &&
+         std::ranges::all_of(rows_tree_names(d, kv8),
+                             [](const std::string& n) { return std::filesystem::exists(kernels::path(n)); });
+}
+
+// A request of n rows keeps at most n / 3 states at once, those of a request whose first row is m0 from slot m0 / 3 on.
+size_t tree_states_bytes(const model::ModelDesc& d, uint32_t M) {
+  constexpr size_t kD = Qwen35::kGdnHeadDim;
+  return size_t(M / 3) * d.gdn_v_heads * kD * kD * kFp32;
+}
+
 size_t rows_launches(const model::ModelDesc& d, bool head, uint32_t M) {
   // past 8 rows the delta-net step's prep launch a layer
   return (head ? verify_launches(d) + 1 : decode_launches(d)) + (M > DecodeScratchDims::kM ? d.gdn_layers : 0);

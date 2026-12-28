@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <filesystem>
 #include <print>
 #include <stdexcept>
 #include <string>
@@ -167,6 +168,11 @@ static const char* gdn_solve_entry() { return "pf_gdn_solve"; }
 
 bool gdn_head_had(const model::ModelDesc& d) { return dense_bundle(d); }
 
+std::string gdn_intra_variant(const std::string& dir, uint32_t k_heads, uint32_t v_heads, bool own) {
+  const std::string v = kernels::pf_gdn_intra_variant(k_heads, v_heads);
+  return own && std::filesystem::exists(kernels::variant_path(dir, v + "_I8")) ? v + "_I8" : v;
+}
+
 void gdn_calls(Context& cx, KernelCache& kc, PrefillScratch& s, std::span<const GdnCall> calls, float* gdn_state,
                uint16_t* conv_ring, const void* small, bool partials_bf16, bool one_card, const float* had_sgn) {
   require(!partials_bf16 || dense_bundle(s.desc()),
@@ -253,7 +259,7 @@ void gdn_calls(Context& cx, KernelCache& kc, PrefillScratch& s, std::span<const 
       //      (v-head, sub-chunk), the scan's inputs in its layouts. Judged, not bitwise: DPAS dots, a blocked
       //      solve, T as hi / lo limbs (Q1-Q4 bf16 as before). Qwen3.8: the one-card walk
       //      at 16 / 48 heads and the tp card at 8 / 24, on both backends (INTRA_WU2).
-      cx.launch(kc(kernels::pf_gdn_intra_variant(k_heads, heads), "pf_gdn_intra"), heads, chunks(c), 1,
+      cx.launch(kc(gdn_intra_variant(d, had_sgn != nullptr), "pf_gdn_intra"), heads, chunks(c), 1,
                 {PtrArg(p_xb), PtrArg(p_g), PtrArg(p_beta), PtrArg(p_w), PtrArg(p_u), PtrArg(p_A2),
                  arg_val(c.C)});
       profile_wait(cx, Phase::kGdnWu);

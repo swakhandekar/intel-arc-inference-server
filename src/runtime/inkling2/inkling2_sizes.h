@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include "loader/inkling2_loader.h"
+#include "runtime/draft_pass.h"
 #include "runtime/gpu_state.h"
 #include "runtime/memory_plan.h"
 #include "runtime/prefill/fp32_operands.h"
@@ -252,11 +253,35 @@ uint32_t tp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inklin
 // are pages of kKvPage positions any request may grow into up to the cap; each request owns its window rings,
 // convolution histories, Control and DFlash 2 session (its rings and draft control). A step of several requests
 // carries up to kStepRows rows (a request's run at most kRows); the DFlash 2 drafter drafts up to kDraftSeqs blocks
-// of kRows rows in one pass, and past kDraftSeqs requests in two passes, one a group of requests (kDraftGroups; each
-// group's pass and rows commit binds its own requests' rings).
-inline constexpr uint32_t kMaxSeqs = 8, kMaxTpSeqs = 8, kDraftSeqs = 4, kDraftGroups = 2, kStepRows = 16;
+// of kRows rows in one pass, and past kDraftSeqs requests in two passes (kDraftGroups; each pass binds its own
+// requests' rings), up to kMaxSeqs requests one a fixed group of them. More are any requests a pass: its list is
+// recorded over the rings of a set of them (runtime/request_sets.h).
+inline constexpr uint32_t kMaxSeqs = 8, kMaxTpSeqs = 16, kDraftSeqs = 4, kDraftGroups = 2, kStepRows = 16;
 inline constexpr uint32_t kDraftSeqsRows = kDraftSeqs * kRows;   // the batched draft's rows: a block of kRows a request
 inline constexpr size_t kSeqsTableBytes = (kDraftSeqsRows + 8 * kDraftSeqs) * sizeof(uint32_t);
+// the tables of that size an engine of `requests` keeps: a draft pass's each, then the rows commit's, one a kDraftSeqs
+// requests whose rings one launch of it writes
+constexpr uint32_t seqs_tables(uint32_t requests) {
+  return kDraftGroups + std::max(kDraftGroups, (requests + kDraftSeqs - 1) / kDraftSeqs);
+}
+// The batched draft's lists as the draft pass's table (runtime/draft_pass.h), on one card and on two (each card runs its
+// half of every list): up to kDraftSeqs requests one group, more two groups of (requests + 1) / 2 and the rest, a list
+// of kDraftSeqsRows rows each; past kMaxSeqs one list over any kDraftSeqs of them. A request's block is kRows rows.
+// Throws for another number of cards.
+constexpr DraftTable draft_table(uint32_t cards, uint32_t requests) {
+  if (cards != 1 && cards != 2)
+    throw std::invalid_argument("Inkling: the batched draft's lists are built over one card or two, not over " +
+                                std::to_string(cards));
+  DraftTable t{.cards = cards, .edge = kRows, .deepest = kRows, .lists = {}};
+  if (requests > kMaxSeqs) {
+    t.lists.push_back({kDraftSeqsRows, 0, requests, kDraftSeqs});
+    return t;
+  }
+  const uint32_t group1 = requests > kDraftSeqs ? (requests + 1) / 2 : 0;
+  t.lists.push_back({kDraftSeqsRows, 0, group1 ? group1 : requests, group1 ? group1 : requests});
+  if (group1) t.lists.push_back({kDraftSeqsRows, group1, requests - group1, requests - group1});
+  return t;
+}
 // sizes() for `pool` (2..kMaxTpSeqs requests, the drafter DFlash 2 or off): the full visits' K / V (and scales) at
 // pool.pages x kKvPage positions, every request's own state x seqs (rings, histories, its Control and StepIo, one
 // more of each for the row step; the drafter's rings and draft control), the page and row tables, the verify scratch

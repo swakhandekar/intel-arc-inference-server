@@ -605,15 +605,6 @@ target_include_directories(probe_writethrough PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(probe_writethrough PRIVATE b70_prefill_host b70_runtime b70_loader b70_model b70_l0 pthread)
 b70_target_kernel_dir(probe_writethrough)
 add_dependencies(probe_writethrough ${PT_KERNELS} ${PT_PF_KERNELS})
-# --- time to first token at 60k through PrefixSession ---
-if(TARGET b70_tokenizer)
-  add_executable(probe_prefix_s12 probe_prefix_s12.cc)
-  target_include_directories(probe_prefix_s12 PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
-  target_link_libraries(probe_prefix_s12 PRIVATE b70_server b70_tokenizer b70_prefill_host b70_runtime
-    b70_loader b70_model b70_l0 pthread)
-  b70_target_kernel_dir(probe_prefix_s12)
-  add_dependencies(probe_prefix_s12 ${PT_KERNELS} ${PT_PF_KERNELS})
-endif()
 # the tie-aware rule at a replay divergence (tools/prefix/replay_ab.sh)
 add_executable(probe_tie_judge probe_tie_judge.cc)
 target_include_directories(probe_tie_judge PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})

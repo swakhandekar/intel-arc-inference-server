@@ -612,7 +612,7 @@ void penalised_fallback_rows_case() {
   const server::TopRows one{ids1.data(), val1.data(), C, C}, two{ids2.data(), val2.data(), 2 * C, C};
   const server::TopRows qone{qids1.data(), qval1.data(), C, C}, qtwo{qids2.data(), qval2.data(), 2 * C, C};
 
-  std::vector<Sampling> modes(4);
+  std::vector<Sampling> modes(7);
   for (Sampling& s : modes) s.greedy = false, s.seen = &seen;
   // the server's default for Qwen4 with thinking off: presence 1.5, exempt inside tool calls
   modes[0].temperature = 0.7f, modes[0].top_k = 20, modes[0].top_p = 0.95f, modes[0].presence_penalty = 1.5f,
@@ -624,7 +624,27 @@ void penalised_fallback_rows_case() {
   modes[3].temperature = 1.3f, modes[3].top_k = 5, modes[3].top_p = 0.9f, modes[3].softcap = 30.0f,
   modes[3].logit_mult = 0.5f, modes[3].presence_penalty = 1.0f, modes[3].frequency_penalty = 0.2f,
   modes[3].repetition_penalty = 1.1f;
-  // the rule: penalties that only lower logits, top-k set and at most the cover, no banned ids
+  // banned ids: some of each row's best, one no candidate, one past the vocabulary; alone and with a penalty
+  std::vector<uint32_t> banned{3999, used + 5};
+  for (uint32_t r = 0; r < R; ++r) banned.push_back(ids1[size_t(r) * C + r % 3]);
+  modes[4].temperature = 0.8f, modes[4].top_k = 40, modes[4].top_p = 0.95f, modes[4].banned = &banned;
+  modes[5] = modes[0];
+  modes[5].banned = &banned;
+  // Muse's header rules: a request that has to call first (the turn's end banned), a draft that opens a header (the rows
+  // in it may go on with a few ids only)
+  server::SeenIds::CallMessages marks;
+  marks.start = ids1[2 * C + 1], marks.message = 77, marks.ends = {ids1[C], ids1[3 * C + 1]}, marks.plain = {{}, {5}};
+  server::SeenIds muse_seen;
+  muse_seen.exempt_call_messages(&marks, false);
+  for (uint32_t id : {11u, 12u, 13u}) muse_seen.add_output(id);
+  server::HeaderRules rules;
+  rules.call_first = true;
+  rules.role = {5};
+  rules.message = marks.message;
+  rules.ends = marks.ends;
+  modes[6].temperature = 1.0f, modes[6].top_k = 50, modes[6].top_p = 0.95f, modes[6].seen = &muse_seen;
+  modes[6].header_rules = &rules;
+  // the rule: penalties that only lower logits, banned ids and header rules, top-k set and at most the cover
   for (const Sampling& s : modes) CHECK(server::top_rows_usable(s, C) && !server::top_rows_exact(s, C));
   {
     Sampling s = modes[0];
@@ -643,15 +663,12 @@ void penalised_fallback_rows_case() {
     s.top_k = C + 1;
     CHECK(!server::top_rows_usable(s, C));
     s = modes[0];
-    const std::vector<uint32_t> banned{3};
-    s.banned = &banned;
-    CHECK(!server::top_rows_usable(s, C));
-    s = modes[0];
     s.presence_penalty = 0.0f;   // no penalty at all: the exact rule
     CHECK(server::top_rows_usable(s, C) && server::top_rows_exact(s, C));
   }
 
   uint32_t decided[2] = {0, 0}, fell[2] = {0, 0};
+  std::vector<uint32_t> by_mode(modes.size(), 0);
   for (const Sampling& s : modes)
     for (uint64_t seed = 0; seed < 40; ++seed) {
       const Noise n{seed, uint32_t(seed * 53)};
@@ -661,7 +678,7 @@ void penalised_fallback_rows_case() {
       std::vector<uint32_t> hist{seed % 5 == 4 ? kOpen : ids1[0]};
       uint32_t d[K];
       for (uint32_t i = 0; i < K; ++i) {
-        d[i] = ids1[size_t(i + 1) * C + dg() % 8];
+        d[i] = &s == &modes[6] && i == 5 && seed % 4 == 0 ? marks.start : ids1[size_t(i + 1) * C + dg() % 8];
         hist.push_back(d[i]);
       }
       for (const server::TopRows* t : {&one, &two}) {
@@ -677,6 +694,7 @@ void penalised_fallback_rows_case() {
           const std::optional<server::FilteredProbs> c = server::filter_top_penalised(*t, r, used, s, tail);
           if (c) {
             ++decided[w];
+            ++by_mode[size_t(&s - modes.data())];
             check_same_filter(*c, f);
           } else {
             ++fell[w];
@@ -716,10 +734,85 @@ void penalised_fallback_rows_case() {
       }
     }
   for (uint32_t w = 0; w < 2; ++w) CHECK(decided[w] > 0 && fell[w] > 0);
+  CHECK(by_mode[4] > 0 && by_mode[5] > 0 && by_mode[6] > 0);   // banned ids, header rules
   std::printf("penalised candidate rows, bound and fallback: %u / %u rows decided on the candidates (one card / tp halves), %u / %u read "
               "whole; filter_top_penalised is filter_probs where decided, draws, accept_sampled, the tree "
-              "and the head's drafts the whole rows' over 40 keys x 4 samplings\n",
+              "and the head's drafts the whole rows' over 40 keys x 7 samplings\n",
               decided[0], decided[1], fell[0], fell[1]);
+}
+
+// No top-k (or one past an eighth of the vocabulary): filter_probs over a whole vocabulary of 200,000 ids holds them by
+// descending logit, equal logits by id, and draw takes the largest log p + g, the first of equals - against a plain sort
+// and a plain walk. Rows on a grid (ties everywhere, 0 and -0), with banned ids and penalties, min_p and a top_p near 1.
+void whole_vocabulary_case() {
+  constexpr uint32_t V = 200000;
+  std::mt19937_64 g(99);
+  std::normal_distribution<float> normal(0.0f, 3.0f);
+  server::SeenIds seen;
+  for (uint32_t t = 0; t < 300; ++t) seen.add_output(uint32_t(g() % V));
+  const std::vector<uint32_t> banned{5, 77, 1999};
+  uint32_t draws = 0;
+  for (const float grid : {0.0f, 0.5f})
+    for (uint32_t mode = 0; mode < 6; ++mode) {
+      std::vector<float> row(V);
+      for (uint32_t i = 0; i < V; ++i) {
+        const float z = normal(g);
+        row[i] = grid > 0.0f ? std::round(z / grid) * grid : z;   // round() gives both 0 and -0
+      }
+      for (uint32_t j = 0; j < 5; ++j) row[g() % V] = 14.0f + float(j / 2);
+      Sampling s;
+      s.greedy = false, s.temperature = 0.9f, s.top_k = 0, s.top_p = 1.0f;
+      if (mode == 1) s.top_p = 0.999f;
+      if (mode == 2) s.min_p = 0.001f;
+      if (mode == 3) s.presence_penalty = 0.7f, s.frequency_penalty = -0.3f, s.seen = &seen;
+      if (mode == 4) s.banned = &banned, s.softcap = 30.0f;
+      if (mode == 5) s.top_k = 60000;
+      std::vector<float> z = row;
+      if (mode == 3) server::apply_additive_penalties(z.data(), V, &seen, {}, s.presence_penalty, s.frequency_penalty);
+      std::vector<uint32_t> want;
+      for (uint32_t i = 0; i < V; ++i)
+        if (mode != 4 || std::ranges::find(banned, i) == banned.end()) want.push_back(i);
+      std::ranges::sort(want, [&](uint32_t a, uint32_t b) { return z[a] > z[b] || (z[a] == z[b] && a < b); });
+      const server::FilteredProbs f = server::filter_probs(row.data(), V, s);
+      CHECK(f.ids.size() <= want.size() && std::equal(f.ids.begin(), f.ids.end(), want.begin()));
+      if (mode == 0) CHECK_EQ(f.ids.size(), size_t(V));
+      if (mode == 5) CHECK_EQ(f.ids.size(), size_t(60000));
+      for (uint32_t t = 0; t < 50; ++t, ++draws) {
+        const Noise n{g(), uint32_t(t * 7)};
+        double top = -INFINITY;
+        uint32_t best = 0;
+        for (size_t i = 0; i < f.ids.size(); ++i) {
+          const double u = server::noise_uniform(n.key, n.pos + server::kNoiseSalt, f.ids[i]);
+          const double x = f.probs[i] > 0.0 ? std::log(f.probs[i]) - std::log(-std::log1p(-u)) : -INFINITY;
+          if (x > top) top = x, best = f.ids[i];
+        }
+        CHECK_EQ(server::draw(f, n), best);
+      }
+    }
+  // the acceptance over whole rows, several at once: the plain steps' draws, whatever row the drafts end at
+  std::vector<float> rows(size_t(10) * V);
+  for (float& z : rows) z = normal(g);
+  for (uint32_t r = 0; r < 10; ++r) rows[size_t(r) * V + g() % V] = 30.0f;
+  Sampling s;
+  s.greedy = false, s.top_k = 0, s.top_p = 1.0f, s.presence_penalty = 0.4f, s.seen = &seen;
+  for (uint32_t t = 0; t < 12; ++t) {
+    const Noise n{g(), t * 31};
+    std::vector<uint32_t> hist{3}, drafts;
+    uint32_t next = 0;
+    for (uint32_t i = 0; i < 10; ++i) {   // the ids of plain steps, a wrong draft at place t
+      next = server::draw(server::filter_probs(rows.data() + size_t(i) * V, V, s, hist), n.at(i));
+      if (i == t || i == 9) break;
+      drafts.push_back(next);
+      hist.push_back(next);
+    }
+    const uint32_t kept = uint32_t(drafts.size());
+    while (drafts.size() < 9) drafts.push_back(next + 1), hist.push_back(next + 1);
+    const server::AcceptResult a = server::accept_sampled(rows.data(), drafts.data(), 9, V, V, s, n, hist);
+    CHECK_EQ(a.accepted, kept);
+    CHECK_EQ(a.next_token, next);
+  }
+  std::printf("whole vocabulary: the order of a plain sort and the draw of a plain walk, %u draws; ten rows accepted as "
+              "plain steps draw them\n", draws);
 }
 
 }  // namespace
@@ -1265,6 +1358,7 @@ int main() {
   // 17. Penalties that only lower logits (repetition too) on the candidates: the bound, the rows read whole where it
   // fails, the draws, the tree and the head's drafts.
   penalised_fallback_rows_case();
+  whole_vocabulary_case();
   ++cases;
   std::printf("spec_accept_test: %d/18 cases passed\n", cases);
   return cases == 18 ? 0 : 1;

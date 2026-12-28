@@ -21,7 +21,7 @@
 //   rope         fp32 [max_len + M][head_dim]: cos | sin halves at every position a block row can reach
 //   ring_k/_v    bf16 [layers][slots][kv heads][head_dim]: a sliding layer's slots = its window (the ring), a full
 //                layer's = max_len (no published Qwen3.8 drafter has one)
-//   taps         bf16 [M][taps x target hidden]: the projection's input rows (DFlash's verify list writes them)
+//   taps         bf16 [kTapRows][taps x target hidden]: the projection's input rows (the verify lists write them)
 //   resid, h     fp32 [M][hidden]; x bf16 [M][hidden] (every norm's output and its GEMV copy)
 //   xa           bf16 [M][max(hidden, q_n, inter)]: the conv's / attention's / SiLU's GEMV input
 //   gout         fp32 [S][M][N]: the largest block linear output (int4 grid split-K, otherwise S=1)
@@ -55,6 +55,8 @@ struct SessionSizes {
   size_t total() const { return gs::bytes(*this); }
 };
 // DFlashBuffers' allocations: a session's (the base) and the draft list's (one allocation of each name).
+// A session's tap rows: the 16-row lists' (a block of 16, one request's draft trees).
+inline constexpr uint32_t kTapRows = DecodeScratchDims::kWideM;
 struct DFlashSizes : SessionSizes {
   [[=gs::constant]] size_t rope = 0;   // uploaded once at construction
   [[=gs::scratch, =gs::zero_on_reset]] size_t resid = 0;

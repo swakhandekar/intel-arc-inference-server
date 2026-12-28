@@ -51,6 +51,21 @@ bool SyncEvent::host_wait(uint64_t timeout_ns) const {
   return true;
 }
 
+Gate::Gate(const std::vector<Context*>& cards)
+    : e_(*cards.at(0), std::vector<const Context*>(cards.begin(), cards.end())) {
+  for (Context* c : cards) {
+    lists_.push_back(CmdList::regular(*c));
+    lists_.back().wait_event(e_.handle());
+    lists_.back().close();
+    copies_.push_back(CmdList::immediate_copy(*c));
+  }
+}
+
+void Gate::read(uint32_t card, void* host, const void* device, size_t bytes) {
+  copies_.at(card).copy(host, device, bytes);
+  copies_[card].host_synchronize();
+}
+
 SyncEventPool::SyncEventPool(Context& ctx, const std::vector<const Context*>& devices, uint32_t count) {
   if (devices.empty() || count == 0) throw std::runtime_error("l0::SyncEventPool: no device or no event");
   std::vector<ze_device_handle_t> devs;

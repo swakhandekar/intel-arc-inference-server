@@ -51,7 +51,7 @@ struct MtpCost {
   static MtpCost qwen4_35b_dflash_one_card();
   static MtpCost qwen4_35b_dflash_tp();
   // DFlash under tensor parallel (the packed W4A16 drafter split over both cards, the 2-bit candidate
-  // head, fp32 crossings) - tp_dflash_test cost at depth 4096.
+  // head, fp32 crossings) - probe_tp_rows_step --time at depth 4096.
   static MtpCost tp_dflash();
 
   // the same verify rows with a free draft - prompt lookup proposes on the host in
@@ -72,7 +72,7 @@ struct MtpCost {
   static constexpr double kDFlashDraftCandidateInt8 = 0.217462;
   // The packed AutoRound drafter (urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound, the default): its draft pass in
   // plain steps at depth 4096.
-  static constexpr double kDFlashDraftCandidateInt4 = 0.151481;
+  static constexpr double kDFlashDraftCandidateInt4 = 3.469 / 29.091;
   // Qwen3.8-27B's DSpine drafter (its packed int4 export, a block of 16) on one card, the int8 head and bf16 KV: K <= 7
   // verifies on the 8-row lists, K 8..15 on the one 16-row tap list (kDSpineVerify16 whatever K); the draft pass drafts
   // all 15 rows (kDSpineDraft at K 8..15, kDSpineDraft8 at K <= 7, where the attention's second row block stops).
@@ -109,12 +109,6 @@ struct MtpCost {
   static MtpCost inkling_dflash2_tp();
   // the same under `--parallel tp` at depth 4096, the drafter's layers split (served tp's table by depth: kTpCosts).
   static MtpCost inkling_dspark_tp();
-  // Muse Glimmer 1.5 with its packed int4 DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant),
-  // measured at depth 4096 (plain step + verify_spec_greedy(M) + commit_spec, M padded to {2, 4, 8, 16}, flat
-  // 16-row draft pass) on one card and under --parallel tp, plus depth-interpolated tables across 4k..474k.
-  static MtpCost muse_dflash();
-  static MtpCost muse_dflash_tp();
-  static std::vector<std::pair<uint32_t, MtpCost>> muse_dflash_by_depth(bool tp);
 
   uint32_t max_k() const;              // the deepest K both lists cover
   double cost(uint32_t k) const;       // K = 0: 1 (a plain step)
@@ -134,11 +128,18 @@ struct RowCost {
   bool dflash = false;
   double mtp_draft = 0.13, dflash8 = 0.22, dflash32 = 0.35;
   double v8 = 1.44, v16 = 1.74, v32 = 2.13;
+  double v2 = 0;        // the verify at 2 rows, the line to v8 from there; 0: the line from the plain step
+  double request = 0;   // each request past the second: its own K, V and state beside the rows
   double verify(uint32_t rows) const;
-  double step(const std::vector<uint32_t>& ks) const;   // one entry a row: its drafts
+  double step(const std::vector<uint32_t>& ks) const { return step(ks, ks); }   // one entry a row: its drafts
+  // the step that verifies ks of the `drafted` drafts its draft pass made: the pass is paid whatever is verified
+  double step(const std::vector<uint32_t>& ks, const std::vector<uint32_t>& drafted) const;
   // Qwen4-35B-A3B on one card, several requests' rows in one verify (b70-serve's fixed table: its ids depend on the rows
   // a step takes, so they are not timed)
   static RowCost qwen4_35b_one_card();
+  // Qwen3.8-27B with its packed int4 DFlash 2 drafter, one card or --parallel tp (probe_qwen_rows_step and
+  // probe_tp_rows_step --time at depth 4096, bf16 KV)
+  static RowCost qwen38_dflash(bool tp);
 };
 
 // the scheduler's deal over a cost table: the drafts go one at a time to the row whose next draft is
@@ -150,9 +151,46 @@ std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::
                                    std::function_ref<double(const std::vector<uint32_t>&)> cost);
 // The same deal over each row's own odds: kept[n][j] the odds that row n's first j + 1 drafts are all kept (alpha^(j+1)
 // above; after the draft pass, the running product of the drafts' calibrated selector probabilities), kept[n] at least
-// want[n] long.
+// want[n] long. `least`: the drafts each row has before the deal, whatever their odds (empty: none).
 std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
-                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost);
+                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost,
+                                   const std::vector<uint32_t>& least = {});
+
+// A request none of whose drafts is verified, dealt none or all of them cut after the draft pass, learns nothing of its
+// text, so its odds stay what stopped them: after kFirst such rounds it is due a retry, a draft verified whatever its
+// odds. A rejected one doubles the wait up to kMost, a kept one makes it due in the next round, until its drafts are
+// verified without.
+struct DraftRetry {
+  static constexpr uint32_t kFirst = 8, kMost = 64;
+  uint32_t idle = 0, gap = kFirst;   // rounds since a draft of it was verified, and before the next retry
+  bool wants = false, trying = false;   // this round it asked for drafts; it has one as a retry
+  bool due() const { return idle >= gap; }
+  // a round's deal: `want` drafts asked for, `dealt` by the prices, `k` with the retries
+  void deal(uint32_t want, uint32_t dealt, uint32_t k) {
+    wants = want > 0;
+    trying = k > 0 && (dealt == 0 || due());
+  }
+  // the round's outcome
+  void checked(uint32_t verified, bool kept) {
+    if (verified == 0) {
+      idle += wants;
+    } else if (trying) {
+      gap = kept ? kFirst : std::min(2 * gap, kMost);
+      idle = kept ? gap : 0;
+    } else {
+      idle = 0;
+      gap = kFirst;
+    }
+    trying = false;
+  }
+};
+// The retries beside a deal: k[n] its drafts, want[n] the most row n asked for. Beside rows that draft each due one gets a
+// draft. Where nobody drafts and one is due, as many of the rows without drafts as make a retry cheapest (`cost`, the
+// longest without first): on a list chosen by its deepest row all of them. Where the step's `budget` rows are full the
+// row with the most drafts gives one of its. A draft no list takes is left out.
+std::vector<uint32_t> deal_retries(std::vector<uint32_t> k, const std::vector<uint32_t>& want,
+                                   const std::vector<const DraftRetry*>& retry, uint32_t budget,
+                                   std::function_ref<double(const std::vector<uint32_t>&)> cost);
 
 // A (depth, table) list ascending (AdaptiveKOptions::by_depth): the table at pos, interpolated between the depths, the
 // ends held. Every table has the first's rows.
@@ -174,6 +212,8 @@ struct AdaptiveKOptions {
   // b70-serve --spec-fixed-k (development): K = max_k every iteration, so a served A/B's two sides draft and verify the
   // same rows and write the same text (the adaptive K follows the drafts' acceptance, which one side's other ids move).
   bool fixed = false;
+  // The engine plans each round's rows itself (server/round_planner.h): K = max_k every iteration, the most it may draft.
+  bool planned = false;
   MtpCost cost;
   // Costs that move with the context (Inkling: its drafter's full layer and the full visits read every
   // position): (depth, table) ascending; next(pos) uses the table interpolated at pos (the ends held) in place of cost.

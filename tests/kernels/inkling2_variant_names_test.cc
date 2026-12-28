@@ -189,4 +189,14 @@ int main() {
                                kernels::pf_gemm_i8_m128_variant(kernels::pf_gemm_i8_variant(false))})
     prompt.insert(n);
   CHECK(same("prompt", prompt, ink::kPrefillVariants));
+  // A controller as one launch: its name, and the cards it is for - an Xe-core a (row, stream), at 20 and 32 cores.
+  CHECK_EQ(ink::controller_one(8, 3), std::string(ink::kSplitGlue) + "_ONE_M8_S3");
+  for (const unsigned m : {7u, 8u, 9u, 10u}) {
+    CHECK(ink::controller_one_fits(m, 3, 32));
+    CHECK(!ink::controller_one_fits(m, 3, 20));
+  }
+  CHECK(ink::controller_one_fits(6, 3, 20));
+  CHECK(!ink::controller_one_fits(11, 3, 32));
+  CHECK(ink::controller_one_fits(16, 1, 20));
+  CHECK(!ink::controller_one_fits(16, 3, 32));
 }

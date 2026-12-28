@@ -10,15 +10,14 @@
 //     at base (the root when base = 0).
 // Every entry stores the exact ids it covers and a 64-bit hash chain over them; a lookup
 // matches the hash and then compares the ids, so a collision never produces a wrong hit.
-// Eviction is LRU over leaves only (a block with a child is never evicted, so no snapshot
-// outlives its blocks), and entries in use by the current request are pinned until
-// release().
+// A full store drops snapshots first that later ones of the same chat stand in for (mark_old),
+// then the least recently used leaf (a block with a child is never evicted, so no snapshot
+// outlives its blocks); entries in use by the current request are pinned until release().
 //
-// PrefixSession is the request path over server::EngineIface: plan, restore, tail
-// prefill with the block hook writing through, and the request-end snapshot. With
-// `split_last` (b70-serve --prefix-split-last, chat only; off by default) it prefills the
-// tail up to len - 1
-// and feeds the last prompt id through one decode replay, so the prompt-end snapshot sits
+// PrefixSlots (server/scheduler.h) is the request path over it: plan, restore, the tail's prompt passes with a store at
+// each snapshot point, and the request-end snapshot. With
+// `split_last` (b70-serve --prefix-split-last, chat only; off by default) the prompt passes end at len - 1
+// and the last prompt id goes through one decode replay, so the prompt-end snapshot sits
 // at len - 1: the next turn's history usually diverges exactly there (the template's
 // "<think>\n" becomes "<think>\n\n</think>" when the client does not send the reasoning
 // back), and the same prompt again restores at len - 1. The price: the
@@ -44,6 +43,7 @@
 // (EngineIface::save_head: the last prompt row's logits and the first generated id), so the
 // same prompt again restores the whole of it - pos == len, the first id pending, no prefill.
 // Only such a snapshot is a restore point at len; every other one stays at <= len - 1.
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -54,6 +54,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "common/host_memory.h"
 #include "server/deps.h"
 #include "server/prefix_disk.h"
 
@@ -63,6 +64,15 @@ struct HostAlloc {                       // pinned host memory in b70_serve, mal
   virtual ~HostAlloc() = default;
   virtual void* alloc(size_t bytes) = 0;  // nullptr when it cannot
   virtual void free(void* p, size_t bytes) = 0;
+  // Memory held in regions that go back to the system one at a time (PrefixCache::ease). None (the default): it stays.
+  virtual size_t regions() const { return 0; }
+  virtual size_t held_bytes() const { return SIZE_MAX; }              // what the regions present hold
+  virtual size_t region_of(const void* /*p*/) const { return 0; }     // the region an allocation lies in
+  virtual size_t region_live(size_t /*r*/) const { return 0; }        // its allocations
+  virtual size_t region_bytes(size_t /*r*/) const { return 0; }       // its size; 0: given back
+  virtual void give_back(size_t /*r*/) {}   // a region without allocations goes back to the system
+  virtual bool take_back() { return false; }   // a region given back is taken again; true once it is there
+  virtual bool moving() { return false; }      // one is on its way, either way
 };
 
 class PrefixCache {
@@ -121,19 +131,16 @@ class PrefixCache {
   // prompt end's, so a later plan() may restore all of ids[0:end]. `anywhere`: the snapshot is a restore point off the
   // grid too - decode wrote its last rows (a request end), or --prefix-split-last's prompt end; neither is a cold run's
   // state, so neither restore promises a cold run's ids. A snapshot already present at `end` is kept as it is.
-  // `is_block_end`: whether `end` is a multiple of the block.
+  // `is_block_end`: whether `end` is a multiple of the block. `ring_from`: the drafter's ring in the state holds rows
+  // from this position on (Plan::ring_from).
   Slot reserve(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false,
-               bool anywhere = false);
-  void commit(const Slot& slot);         // after the engine has filled it
-  // An engine may land a block hook's copies only as its prefill returns (Qwen4ExpEngine puts save_kv's copies on the
-  // prefill's own lists and waits for them at its end), so the entries committed meanwhile get no file until then:
-  // hold_writes(true) before the prefill, hold_writes(false) after it returns queues what was held. release() drops
-  // what is still held (a prefill that threw).
-  void hold_writes(bool hold);
-  // The entries reserved since hold_writes(true), when the engine cannot say that its copies into them ended
-  // (runtime::HookCopiesRunning): never a hit and never written to disk, and their memory stays theirs, so a late copy
-  // lands in no other entry. Before release().
-  void abandon();
+               bool anywhere = false, uint32_t ring_from = 0);
+  // after the engine has filled it. `past_queue`: its files are queued whatever the disk's queue holds
+  // (PrefixDisk::write): a prompt's points come faster than a steady flow of stores
+  void commit(const Slot& slot, bool past_queue = false);
+  // The entries of a slot when the engine cannot say that its copies into them ended: never a hit and never written to
+  // disk, and their memory stays theirs, so a late copy lands in no other entry. Before release().
+  void abandon(const Slot& slot);
 
   struct Plan {
     enum Kind { Cold, Continue, Restore } kind = Cold;
@@ -141,6 +148,7 @@ class PrefixCache {
     uint32_t kv_from = 0;                // Restore: KV [kv_from, restart) comes from the host
     const void* state = nullptr;         // Restore
     const void* head = nullptr;          // Restore of the whole prompt: engine.load_head(head)
+    uint32_t ring_from = 0;              // Restore: the drafter's ring there holds rows from this position on
     struct Run {
       uint32_t begin, end;
       const void* host;
@@ -159,11 +167,12 @@ class PrefixCache {
   Plan plan(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& resident,
             bool resident_valid, bool whole = false, bool continues = true);
   // Only snapshots the prompt pass wrote are restore points: one stored `anywhere` (decode wrote its last rows, or
-  // --prefix-split-last's replay) never is (PrefixSession / PrefixSlots' `recompute_answers`).
+  // --prefix-split-last's replay) never is (PrefixSlots' `recompute_answers`).
   void prompt_pass_only(bool on) { prompt_pass_only_ = on; }
   // The snapshot at `end` of ids[0:end) (0: none), as far as the store has it, counts as used now. A request path calls
   // it with the end of the chat's system prompt and tools at every turn, also one that restores further on, so the
-  // point every new chat restores from is not evicted before the middles of chats that have moved past theirs.
+  // point every new chat restores from is not evicted before the middles of chats that have moved past theirs; once a
+  // second chat has named it, no later snapshot stands in for it.
   // True when an earlier call named the same ids (the last kSystems different ones are known): only then is the
   // snapshot worth taking, since a system prompt with a date or a folder in it comes in one chat alone.
   bool used(const std::vector<uint32_t>& ids, uint32_t end)
@@ -181,6 +190,24 @@ class PrefixCache {
   uint32_t holds(const std::vector<uint32_t>& ids, uint32_t end, bool* snapshot) const
     pre(end <= ids.size() && snapshot != nullptr);
   void unkeep(uint64_t handle);
+  // Memory for a session set aside whole: its state and its KV [0, end) in block pieces, the budget's as the entries'
+  // are but no entry - nothing restores it by its ids. False, and nothing held, when the budget cannot make the room;
+  // nothing is evicted for one the budget could never hold (aside_bytes).
+  struct Aside {
+    void* state = nullptr;
+    std::vector<Piece> kv;
+  };
+  size_t aside_bytes(uint32_t end) const;
+  // The machine is short of host memory (common::HostPressure, looked at once a second, ten times a second while it is
+  // short): the region whose newest entry is the oldest (one a full store drops first counts for none) goes back to the
+  // system, its entries dropped, one a call; with room again a region is taken back. Called between engine calls. True
+  // when memory is short and every region holds something in use.
+  bool ease();
+  // A test's memory in place of the machine's, looked at on every call.
+  void set_host_memory(std::function<common::HostMemory()> look) { look_ = std::move(look); }
+  bool set_aside(uint32_t end, Aside* aside)
+    pre(aside != nullptr && aside->state == nullptr && aside->kv.empty());
+  void free_aside(Aside* aside);
 
   size_t bytes_used() const { return used_; }
   uint64_t kv_form() const;              // the root of every chain
@@ -192,10 +219,14 @@ class PrefixCache {
 
  private:
   uint64_t hash(uint64_t parent, const uint32_t* ids, size_t n) const;
-  Entry* find_block(Entry* parent, const uint32_t* ids) const;
+  Entry* find_block(Entry* parent, const uint32_t* ids, bool reserved = false) const;   // `reserved`: not committed too
   Entry* find_snap(Entry* parent, const uint32_t* ids, uint32_t end) const;
-  bool clear_the_chimney(size_t bytes);  // makes room: evicts unpinned LRU leaves
-  bool excommunicado();                  // evicts the least recently used unpinned leaf
+  bool clear_the_chimney(size_t bytes);  // makes room: evicts unpinned leaves
+  bool excommunicado();                  // evicts one: an earlier snapshot of a line (mark_old), else the LRU leaf
+  void mark_old();                       // Entry::old, for every entry
+  bool evictable(const Entry& e) const;  // not in use, nor being written
+  void evict(Entry* e);                  // a resident entry without resident children
+  std::optional<size_t> oldest_region() const;   // ease()'s choice; none: every region holds something in use
   void* alloc(size_t bytes);             // alloc with eviction retries
   void everybody_wants_a_backstage_pass(const Entry& e);   // frees an entry: a block's one allocation, a snapshot's two
   void but_a_rooms_too_small_cant_fit_that_mass(Entry* e);   // unlinks an entry and frees it
@@ -212,6 +243,7 @@ class PrefixCache {
   void mark_dead(Entry* e);              // an entry whose file is gone, and what hangs off it: never a hit again
   void reap_dead();
 
+  const size_t asked_;                   // the constructor's budget; budget_ is less while regions are given back
   size_t budget_, state_bytes_, head_bytes_;
   KvBytesFn kv_bytes_;
   uint32_t block_, grid_;
@@ -222,101 +254,36 @@ class PrefixCache {
   std::vector<std::unique_ptr<Entry>> all_;
   std::vector<Entry*> pinned_;
   std::map<uint64_t, std::vector<Entry*>> kept_;   // keep()'s entries by handle
-  std::deque<uint64_t> systems_;                   // used()'s ids, hashed, the latest first
+  struct System {
+    uint64_t hash;
+    uint32_t end;
+    bool again;                          // named by more than one call
+  };
+  std::deque<System> systems_;                     // used()'s ids, hashed, the latest first
   uint64_t next_keep_ = 0;
   size_t used_ = 0;
   uint64_t clock_ = 0;
+  std::function<common::HostMemory()> look_;       // set_host_memory
+  common::HostPressure pressure_;
+  std::chrono::steady_clock::time_point next_look_{};
   size_t n_resident_ = 0, n_dead_ = 0;
   std::unique_ptr<PrefixDisk> disk_;
   std::map<std::string, Entry*> by_file_;   // file name -> the entry it belongs to
-  bool holding_ = false;                 // hold_writes(true): maybe_write() keeps the entry in held_
-  std::vector<Entry*> held_;             // pinned (reserve() and plan() pinned them) until release()
-  std::vector<Entry*> fresh_;            // reserved while holding_ (abandon()), pinned as held_
   uint32_t promoted_ = 0;                // the current plan()'s reads from disk
   size_t promoted_bytes_ = 0;
   double promoted_ms_ = 0;
 };
 
-// The request path with the cache on; with budget 0 every request is a
-// reset() and a full prefill.
-class PrefixSession {
- public:
-  // `disk`: the disk tier's directory and cap (null: no disk tier). `recompute_answers`: a hit never resumes from state
-  // decode wrote - a prompt that runs into an earlier answer restores the last prompt-pass snapshot before it and the
-  // prompt pass computes the answer's ids again, so every restore is the state a cold prompt pass leaves; the request
-  // end stores nothing decode wrote.
-  PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc, const DiskConfig* disk = nullptr,
-                bool recompute_answers = false);
-  ~PrefixSession();
-  bool enabled() const { return cache_ != nullptr; }
-
-  struct Report {
-    PrefixCache::Plan::Kind kind = PrefixCache::Plan::Cold;
-    uint32_t restart = 0;                // usage.prompt_tokens_details.cached_tokens
-    size_t kv_bytes = 0;                 // host to device for the restore
-    double restore_ms = 0, prefill_ms = 0, store_ms = 0;   // prefill_ms: the tail to
-                                                            // len - 1 and the last id's replay
-    double plan_ms = 0;                  // the cache lookup (the prompt's block hashes against the entries)
-    double deferred_store_ms = 0;        // the prompt-end snapshot's state and KV, after the first id (in store_ms)
-    uint32_t disk_entries = 0;           // entries read back from disk for the restore, their bytes and the time
-    size_t disk_bytes = 0;               // (in plan_ms)
-    double disk_ms = 0;
-  };
-  // begin() stopped by its `cancelled` predicate at a snapshot point inside the prompt: `at` ids of the prompt are on
-  // the card and stored, a later plan() restores from them.
-  struct Cancelled : std::runtime_error {
-    Cancelled(uint32_t at, uint32_t restart);
-    uint32_t at, restart;
-  };
-  // Leaves the engine at pos == prompt.size() with the first generated id pending.
-  // Throws what the engine throws; the resident session is then unknown.
-  // `defer_prompt_end` (without split_last): the prompt-end snapshot keeps its head image in the hook, its state and
-  // KV wait for store_deferred() - which the caller makes before the first decode step, after the first id is out.
-  // `cancelled` (with the cache on): asked at every snapshot point the prompt pass reaches before its end, once the
-  // snapshot there is stored; true stops the pass there (the engine's hook throws, the chunks already submitted finish)
-  // and begin() throws Cancelled, the resident session unknown as after any throw. With the cache off the engine has
-  // no hook and the pass runs to its end.
-  // `keys` (a prompt with images, server/images.h): the ids the cache matches and stores in place of `prompt`'s, which
-  // the engine prefills.
-  // `system`: the ids of the prompt's start that are the chat's system prompt and tools (server::SystemEnd; 0: none).
-  // From the second chat with them on the prompt pass stores a snapshot at their end (PrefixCache::used,
-  // runtime::system_point), its own engine call up to there.
-  Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
-               const std::function<bool()>& cancelled = {}, const std::vector<uint32_t>* keys = nullptr,
-               uint32_t system = 0);
-  // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
-  double store_deferred();
-  void fed(uint32_t id);                 // every id step() returned: its KV is written
-  // After the last frame: the request-end snapshot. Returns the store time in ms.
-  double end();
-  void fail();                           // the request failed after begin()
-
-  PrefixCache* cache() { return cache_.get(); }
-
- private:
-  void store(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false,
-             bool anywhere = false);
-  void fill(const PrefixCache::Slot& slot);   // the engine's state and KV into a reserved slot, then commit
-
-  EngineIface& engine_;
-  std::unique_ptr<PrefixCache> cache_;
-  std::vector<uint32_t> resident_;
-  bool valid_ = false;
-  // decode wrote the resident session's last rows (an id fed, or --prefix-split-last's replay): a prompt that extends
-  // it continues there (not with recompute_answers), the one hit that cannot promise a cold run's ids. Off the grid a
-  // resident prompt alone (no id fed yet) is not continued: the prompt restores its grid snapshot instead.
-  bool decoded_ = false;
-  bool recompute_ = false;              // the constructor's recompute_answers
-  size_t pass_end_ = 0;                 // resident_[0:pass_end_) the prompt pass wrote (the rest decode)
-  bool split_ = false;                  // begin()'s split_last, during its prefill
-  const std::vector<uint32_t>* prompt_ = nullptr;   // the prompt being prefilled
-  size_t head_at_ = 0;                  // the prompt-end hook's pos whose snapshot keeps the head (0: none)
-  double store_ms_ = 0;
-  bool defer_ = false;                  // begin()'s defer_prompt_end, during its prefill
-  std::optional<PrefixCache::Slot> deferred_;   // the prompt-end snapshot awaiting store_deferred()
-  const std::function<bool()>* cancel_ = nullptr;   // begin()'s `cancelled`, during its prefill
-  size_t prefill_end_ = 0;              // the position the prefill ends at: no stop there
-  uint32_t cancelled_at_ = 0;           // the snapshot point the hook stopped the prefill at (0: it did not)
+// What a request's prefix cache did: the plan's kind and the times.
+struct PrefixReport {
+  PrefixCache::Plan::Kind kind = PrefixCache::Plan::Cold;
+  uint32_t restart = 0;                // usage.prompt_tokens_details.cached_tokens
+  size_t kv_bytes = 0;                 // host to device for the restore
+  double restore_ms = 0, prefill_ms = 0, store_ms = 0;   // prefill_ms: the tail's prompt passes and the last id's replay
+  double plan_ms = 0;                  // the cache lookup (the prompt's block hashes against the entries)
+  uint32_t disk_entries = 0;           // entries read back from disk for the restore, their bytes and the time
+  size_t disk_bytes = 0;               // (in plan_ms)
+  double disk_ms = 0;
 };
 
 const char* plan_kind_name(PrefixCache::Plan::Kind k);

@@ -51,6 +51,7 @@
 #include "cli/hardware_gate.h"
 #include "cli/ids_before_bench.h"
 #include "cli/max_len.h"
+#include "cli/parallel_auto.h"
 #include "cli/pipeline_args.h"
 #include "cli/tap_dump.h"
 #include "common/bf16.h"
@@ -168,6 +169,17 @@ struct DecodeArgs {
 };
 
 inline uint32_t devices_of(const DecodeArgs& a) { return a.pipe.tp() ? 2u : 1u; }
+
+// --parallel auto's inputs (cli/parallel_auto.h): the family's models, and what runs on one card alone.
+inline const ParallelModel& parallel_model(const std::string& path) {
+  return is_flash_next(path) ? kParallelFlashNext : kParallelQwen4;
+}
+inline std::string one_card_only(const DecodeArgs& a) {
+  if (a.layers != 0 || a.layers_auto) return "--layers loads a part of the model on one card";
+  if (!a.dump_taps.empty()) return "--dump-taps reads one card's rows";
+  if (!a.int8_head()) return "two cards split the int8 head only";
+  return "";
+}
 
 // Every refusal that needs no device and no tensor - in this order, each by name (tests/CMakeLists.txt's
 // cli_reject_qwen4exp_*).
@@ -871,18 +883,20 @@ int run_decode(DecodeArgs a) {
   check_args(a);   // before any tensor is read
   const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
   check_checkpoint_args(a, full);
-  // --parallel auto: tp on two visible cards for the whole model (the int8 head split by vocabulary); the --layers
-  // development mode and --dump-taps stay on one card.
   bool gated = false;
   const bool flash_next = is_flash_next(a.path);
-  if (!a.parallel_given && (flash_next || (a.layers == 0 && !a.layers_auto && a.dump_taps.empty() && a.int8_head()))) {
-    a.cards = hardware_gate().cards;
-    gated = true;
-    if (flash_next && a.cards < 2) throw std::runtime_error(std::string(kFlashNextTwoCards) + " (one card visible)");
-    if (a.cards == 2 || flash_next) {
-      a.pipe.mode = Parallel::Tp;
-      std::print(stderr, "parallel: auto -> tp (the whole model on two cards: every layer split over both)\n");
+  if (!a.parallel_given) {
+    const std::string one_card = one_card_only(a);
+    std::string no_peer;
+    if (flash_next || one_card.empty()) {
+      const Hardware hw = hardware_gate(Parallel::Auto);
+      a.cards = hw.cards;
+      no_peer = hw.no_peer;
+      gated = true;
     }
+    if (flash_next && a.cards < 2)
+      throw std::runtime_error(std::string(kFlashNextTwoCards) + " (" + (no_peer.empty() ? "one card visible" : no_peer) + ")");
+    a.pipe.mode = resolve_parallel(Parallel::Auto, parallel_model(a.path), a.cards, 1, no_peer, one_card);
   }
   if (full.forms.int8() && !a.pipe.tp())   // (the loader's refusal, before any device)
     throw std::runtime_error(std::format("{}: the int8 (W8A16) export's weights are {:.1f} GB, more than one 32 GB card "
@@ -922,7 +936,7 @@ int run_decode(DecodeArgs a) {
                              std::to_string(a.max_len.value));
   std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
   if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  if (!gated) a.cards = hardware_gate().cards;
+  if (!gated) a.cards = hardware_gate(a.pipe.mode).cards;
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
   std::vector<l0::Context*> ctx = {c0.get()};
   std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), c0->memory_bytes()};
@@ -1079,7 +1093,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
                              std::to_string(a.max_len.value));
   std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
   if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  const uint32_t tp_cards = gated ? a.cards : hardware_gate().cards;
+  const uint32_t tp_cards = gated ? a.cards : hardware_gate(a.pipe.mode).cards;
   require_two_devices_for_tp(tp_cards);
   require_not_four_for_tp(tp_cards);
   std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);

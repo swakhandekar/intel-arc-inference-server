@@ -51,7 +51,11 @@
 //       its own list), verify_rows of every slot's block (K 7, or as many as the step's 32 rows give each), the greedy
 //       commits with their projection deferred to the next step; each slot's ids must be the reference's, bitwise.
 //
-// usage: dflash_pool_test <target snapshot> <drafter> [--pool | --seqs N]   (cwd = the source tree)
+//   `--pause`: a request paused in its answer and resumed through cli::SlotsEngine (pause_check.h).
+//   `--behind N` (1..8, the packed drafter): the next round's draft submitted behind the running row step
+//       (tests/runtime/behind_rounds.h) over N sequences, at the deepest K the step's rows give each and at K 1.
+//
+// usage: dflash_pool_test <target snapshot> <drafter> [--pool | --pause | --seqs N | --behind N]   (cwd = the source tree)
 // SKIP (77) when either checkpoint is missing.
 #include <algorithm>
 #include <array>
@@ -76,9 +80,11 @@
 #include "loader/dflash_repack.h"
 #include "loader/loader.h"
 #include "loader/snapshot.h"
+#include "runtime/behind_rounds.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_drafter.h"
 #include "runtime/engine.h"
+#include "runtime/pause_check.h"
 
 namespace {
 constexpr uint32_t kK = 3, kPrompt = 1998, kIters = 24;
@@ -679,6 +685,27 @@ int seqs_main(l0::Context& ctx, const std::string& snap, const std::string& dsna
   return ok ? 0 : 1;
 }
 
+int behind_main(l0::Context& ctx, const std::string& snap, const std::string& dsnap, const std::vector<uint32_t>& prompt,
+                uint32_t n) {
+  Rig r(ctx, snap, dsnap, std::vector<uint32_t>(n, kCap), n == 1 ? 0 : n * runtime::kv_pages(kCap));
+  const std::vector<std::vector<uint32_t>> mixes = {std::vector<uint32_t>(n, std::min(7u, r.e->max_rows() / n - 1)),
+                                                    std::vector<uint32_t>(n, 1)};
+  using Runs = std::vector<runtime::TapDrafter::DraftRun>;
+  int bad = runtime::behind_rounds(
+      *r.e, n, mixes, r.d->ring_bytes(), model::Qwen35::kVocab, r.e->model().desc->vocab_used,
+      [&](uint32_t q) { r.e->prefill(std::vector<uint32_t>(prompt.begin() + 100 * q, prompt.begin() + 100 * q + 700)); },
+      [&](const Runs& d) { r.d->draft_rows(*r.e, d); }, [&](const Runs& d) { return r.e->draft_behind(d); },
+      [&](uint32_t q) -> const runtime::dflash::DFlashDraftOut& { return r.d->readback(q); });
+  if (n <= 2 && r.e->takes_trees(16))
+    bad += runtime::behind_trees(
+        *r.e, n, prompt, 700, model::Qwen35::kVocab,
+        [&](uint32_t q) { r.e->prefill(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 700 + q)); },
+        [&](const Runs& d) { r.d->draft_rows(*r.e, d); }, [&](const Runs& d) { return r.e->draft_behind(d); },
+        [&](uint32_t q) -> const runtime::dflash::DFlashDraftOut& { return r.d->readback(q); });
+  std::printf("behind %u: %s\n", n, bad ? "FAIL" : "PASS");
+  return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   std::string snap, dsnap;
   try {
@@ -694,7 +721,16 @@ int main(int argc, char** argv) {
   l0::Context ctx(0);
   if (argc > 3 && std::string(argv[3]) == "--pool")
     return pool_main(ctx, snap, dsnap, prompt, std::vector<uint32_t>(all.begin(), all.begin() + 5000));
+  if (argc > 3 && std::string(argv[3]) == "--pause") {
+    Rig r(ctx, snap, dsnap, std::vector<uint32_t>(kSeqs, kCap), kPoolPages);
+    cli::SlotsEngine se(*r.e, r.e->model().desc->vocab_used, 7, false, false, runtime::Engine::kMaxRows, true);
+    const bool ok = pause_check::run(se, prompt, std::vector<uint32_t>(all.begin(), all.begin() + 700), 7);
+    std::printf("dflash_pool_test --pause: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+  }
   if (argc > 4 && std::string(argv[3]) == "--seqs") return seqs_main(ctx, snap, dsnap, prompt, uint32_t(std::stoul(argv[4])));
+  if (argc > 4 && std::string(argv[3]) == "--behind")
+    return behind_main(ctx, snap, dsnap, prompt, uint32_t(std::stoul(argv[4])));
   bool ok = true;
 
   Record ref;

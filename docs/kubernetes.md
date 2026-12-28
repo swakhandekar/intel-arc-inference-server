@@ -53,8 +53,9 @@ The routes, the queue limit and the timeout are described in
 
 ## Memory
 
-The prefix cache's `auto` size reads the node's memory, not the pod's limit. With a memory limit on the pod, pass
-`--prefix-cache-gb` below that limit in `extraArgs`, or the cache can grow past it and the pod is killed for it.
+The prefix cache's `auto` size counts the node's free memory and the pod's memory limit, and leaves 8 GiB of the smaller
+one free. A size given with `--prefix-cache-gb` in `extraArgs` is taken as it is, with a warning in the log when it leaves
+less. See [host memory](17-running-models.md#host-memory)
 
 ## Install
 

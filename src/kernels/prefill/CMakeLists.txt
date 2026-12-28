@@ -867,18 +867,9 @@ if(B70_TP)
     add_ocloc_kernel(pf_flash_attn_kv8_raw_pair_I8S_Q12KV2 SOURCE ${KV8_CL}
                      DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1 KV8_I8S=1 ${PF_TP_FA}
                      OPTIONS -cl-intel-256-GRF-per-thread)
-    # the bf16-score split chunk reading its own rows as bf16 (kv8.cl KV8_OWN): the writer's and the raw split reader's
-    # twins, which the engine bound before the span fold (an l0-int8 split chunk now scores by int8 with every other
-    # chunk). Plain builds: pf_attn_prep_sg_test runs the writer.
-    add_ocloc_kernel(pf_attn_prep_kv8_own_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_OWN=1 ${PF_TP_FA})
-    add_ocloc_kernel(pf_flash_attn_kv8_raw_split_own_Q12KV2 SOURCE ${KV8_CL}
-                     DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV8_OWN=1 ${PF_TP_FA}
-                     OPTIONS -cl-intel-256-GRF-per-thread)
     # the span-fold builds over int8 at the card's heads (FOLD=1, the one-card block's), the forms a tp card's prompt
-    # pass binds (runtime/prefill/attn.cc): the raw r8 walk, both splits, the int8-score pair and its splits. No fold
-    # twin of the own-rows split above: under the fold a split chunk reads the rows and scores a whole chunk does. The
-    # plain builds above stay as flash_split_test's references.
+    # pass binds (runtime/prefill/attn.cc): the raw r8 walk, both splits, the int8-score pair and its splits: a
+    # split chunk reads the rows and scores as a whole chunk does. The plain builds above stay as flash_split_test's references.
     b70_variant(tp NAME pf_flash_attn_kv8_raw_Q12KV2_FOLD SOURCE ${KV8_CL}
                 DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${PF_TP_FA} FOLD=1
                 OPTIONS -cl-intel-256-GRF-per-thread)
@@ -967,14 +958,14 @@ endif()
 
 # ==== the M-RoPE builds of the Qwen3.8 prompt-pass writers ==== (begin) ====
 # Additive only: the decode block's rule (src/kernels/CMakeLists.txt) for the prompt pass: pf_attn_prep_q16 and
-# pf_attn_prep_kv8 (and their `_I8S` and `_own` forms) at 24 / 4, 16 / 2 and a tensor-parallel card's 12 / 2 heads
+# pf_attn_prep_kv8 (and their `_I8S` forms) at 24 / 4, 16 / 2 and a tensor-parallel card's 12 / 2 heads
 # and their paged twins, each also as `_MR` after the shape suffix with -DMROPE_ROWS: a last argument holds the chunk's
 # (t, h, w) rotary positions. The MTP head's kv-only writers (`_KVO`) are not twinned: the head keeps index positions.
 get_property(_mr_pf DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
-list(FILTER _mr_pf INCLUDE REGEX "^kernel_pf_attn_prep_(q16|kv8)(_I8S|_own)?(_Q16KV2|_Q12KV2)?(_PG[0-9]+)?$")
+list(FILTER _mr_pf INCLUDE REGEX "^kernel_pf_attn_prep_(q16|kv8)(_I8S)?(_Q16KV2|_Q12KV2)?(_PG[0-9]+)?$")
 foreach(_t IN LISTS _mr_pf)
   string(REGEX REPLACE "^kernel_" "" _n "${_t}")
-  string(REGEX REPLACE "^(pf_attn_prep_(q16|kv8)(_I8S|_own)?(_Q16KV2|_Q12KV2)?)(.*)$" "\\1_MR\\5" _mr "${_n}")
+  string(REGEX REPLACE "^(pf_attn_prep_(q16|kv8)(_I8S)?(_Q16KV2|_Q12KV2)?)(.*)$" "\\1_MR\\5" _mr "${_n}")
   add_mr_twin(${_n} ${_mr} 1)
 endforeach()
 # ==== the M-RoPE builds of the Qwen3.8 prompt-pass writers ==== (end) ====

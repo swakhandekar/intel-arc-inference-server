@@ -18,9 +18,10 @@ A request's ids do not depend on:
   noise keyed by the request's `seed`, the position and the token id, and a draft is kept only where that draw
   picks it.
 - **the prefix cache.** A prompt that starts with an earlier prompt restores the cached state and computes the rest
-  exactly as a cold run computes it: a hit restores at a multiple of 64 positions, so up to 63 positions are computed
-  again. With `--deterministic`, a follow-up turn that resends an earlier answer also gets
-  a cold run's ids: the answer is computed again by the prompt pass instead of reusing the state decode wrote.
+  exactly as a cold run computes it: a hit restores at a multiple of 64 positions at least 8 before the earlier
+  prompt's end, so up to 71 positions are computed again. With `--deterministic`, a follow-up turn that resends an
+  earlier answer also gets a cold run's ids: the answer is computed again by the prompt pass instead of reusing the
+  state decode wrote.
 
 ## Per model and mode
 
@@ -76,8 +77,9 @@ size.
   [17-running-models.md](17-running-models.md#reproducible-output)). Two answers are comparable when their fingerprints
   match.
 - **A prefix cache hit inside an earlier answer, without `--deterministic`.** The turn continues from the state decode
-  wrote, which keeps agentic sessions fast; its ids can part from a cold run's. `--prefix-split-last` puts the last
-  prompt id through decode and is outside the guarantee the same way.
+  wrote, which keeps agentic sessions fast; its ids can part from a cold run's. The same holds for a request that
+  begins with the text of another chat's answer and takes that answer's cached rows. `--prefix-split-last` puts the
+  last prompt id through decode and is outside the guarantee the same way.
 
 ## Checking a model
 

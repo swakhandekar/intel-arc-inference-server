@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <map>
 #include <iterator>
 #include <optional>
@@ -71,8 +72,8 @@ struct TokAdapter : server::TokIface {
 
   tok::Tokenizer t;
   std::string path_;
-  tok::Tokenizer::Memo memo;   // the last serial prompt's
-  server::PieceMemo piece_memo;   // the last serial prompt's pieces
+  tok::Tokenizer::Memo memo;   // the last prompt's
+  server::PieceMemo piece_memo;   // the last prompt's pieces
 };
 
 struct TemplateAdapter : server::TemplateIface {
@@ -225,7 +226,7 @@ struct EngineAdapter : server::EngineIface {
   // request's summary line is printed at the START of the NEXT request's
   // prefill() (the earliest point at which this adapter knows the previous
   // one's generation is over: nothing calls prefill() again until the
-  // previous request's last step() has returned to server.cc's loop and a
+  // previous request's last step() has returned and a
   // new one has been accepted). One request is therefore always exactly one
   // line, delayed by one request -- the serve benchmark's host-sampling
   // measurement sends one trailing no-op request to flush the last line.
@@ -233,16 +234,6 @@ struct EngineAdapter : server::EngineIface {
     prefill_begin();
     eng.prefill(ids);
     prefill_end();
-  }
-  void prefill_part(const std::vector<uint32_t>& ids) override {
-    eng.set_prefill_part(true);
-    try {
-      prefill(ids);
-    } catch (...) {
-      eng.set_prefill_part(false);
-      throw;
-    }
-    eng.set_prefill_part(false);
   }
   // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several slots' chunks as
   // one pass (Engine::prefill_runs) between them.
@@ -318,9 +309,9 @@ struct EngineAdapter : server::EngineIface {
 
   uint32_t max_len() override { return eng.max_len(); }
   uint32_t pos() override { return pending_ ? pending_pos_ + pending_j_ + 1 : eng.pos(); }
-  // with no deferred commit, cur_token[0] - what step() and every iteration below read as x.
+  // a deferred run's next id, else cur_token[0] - what step() and every iteration below read as x.
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
-    if (pending_) return std::nullopt;
+    if (pending_) return pending_next_;
     sample_first(sampling);
     return eng.control()->cur_token[0];
   }
@@ -660,6 +651,7 @@ struct EngineAdapter : server::EngineIface {
   // to DFlash is warm. No drafts: one DFlash iteration at k (step_dflash). The verify list's GEMM / attention binding
   // is the engine's (the M >= 2 lists are rebound there; nothing here depends on which kernels they bind).
   uint32_t dflash_window() override { return dflash_lookup_ ? df_->window() : 0; }
+  uint32_t drafter_ring() override { return df_ ? df_->window() : 0; }
 
   std::vector<uint32_t> step_drafts_or_many(const server::Sampling& sampling, uint32_t k_dflash,
                                             const Proposer& propose) override {
@@ -926,7 +918,12 @@ struct EngineAdapter : server::EngineIface {
     eng.save_kv(b, e, host);
   }
   void load_kv(uint32_t b, uint32_t e, const void* host) override { eng.load_kv(b, e, host); }
-  void set_block_hook(BlockHook hook) override { eng.set_block_hook(std::move(hook)); }
+  bool snap_beside(bool on) override {
+    eng.snap_beside(on);
+    return true;
+  }
+  void snap_beside_wait() override { eng.snap_beside_wait(); }
+  bool snap_beside_done() override { return eng.snap_beside_done(); }
   void ingest(const std::vector<uint32_t>& ids) override {
     key_set = false;
     first_host_ = false;
@@ -967,7 +964,7 @@ struct EngineAdapter : server::EngineIface {
   //
   // The key is taken once per REQUEST, lazily, on the request's first sampled token: the request's `seed` if it gave
   // one, else a random one (server::noise_key). prefill() and ingest() re-arm it - every request begins with one of
-  // them (server::PrefixSession::begin) and nothing calls them mid-generation - so the same seeded request draws the
+  // them and nothing calls them mid-generation - so the same seeded request draws the
   // same ids however long the server has run, and an unseeded one never reuses an earlier request's key. The row is
   // the one at eng.pos() - 1 (the prompt's last, or the step's), drawn at that position.
   //
@@ -1049,17 +1046,20 @@ struct EngineAdapter : server::EngineIface {
 // a 4 GiB boundary of the mapping; when two long runs sit there, the padding overflows the
 // 32-bit segment length, the map fails, xe reports EBUSY and the runtime retries the bind
 // forever. An allocation of at most 4 GiB never crosses such a boundary.
+//
+// A piece without allocations goes back to the system when the machine is short of memory (PrefixCache::ease) and is
+// taken again later, each on a thread of its own: 2 GiB take the system a while, and the requests go on meanwhile.
 struct PinnedAlloc : server::HostAlloc {
   static constexpr size_t kUnit = size_t(64) << 10;
   static constexpr size_t kPiece = size_t(2) << 30;
   // Piece i's free space is keyed from i * kStride: the unit between pieces is never free, so a
   // coalescing free never joins two pieces.
   static constexpr size_t kStride = kPiece + kUnit;
-  PinnedAlloc(l0::Context& ctx, size_t bytes) {
+  PinnedAlloc(l0::Context& ctx, size_t bytes) : ctx_(ctx) {
     for (size_t left = bytes / kUnit * kUnit; left > 0;) {
       const size_t n = left < kPiece ? left : kPiece;
-      free_[pieces.size() * kStride] = n;
-      pieces.emplace_back(ctx, l0::MemKind::HostLocked, n, kUnit);
+      free_[pieces_.size() * kStride] = n;
+      pieces_.push_back({std::make_unique<l0::Mem>(ctx, l0::MemKind::HostLocked, n, kUnit), n, 0});
       bytes_ += n;
       left -= n;
     }
@@ -1072,16 +1072,17 @@ struct PinnedAlloc : server::HostAlloc {
       const size_t off = it->first, len = it->second;
       free_.erase(it);
       if (len > n) free_[off + n] = len - n;
-      return pieces[off / kStride].as<uint8_t>() + off % kStride;
+      Piece& p = pieces_[off / kStride];
+      ++p.live;
+      return p.mem->as<uint8_t>() + off % kStride;
     }
     return nullptr;
   }
   void free(void* p, size_t bytes) override {
     const size_t n = (bytes + kUnit - 1) / kUnit * kUnit;
-    const auto* q = static_cast<uint8_t*>(p);
-    size_t i = 0;
-    while (q < pieces[i].as<uint8_t>() || q >= pieces[i].as<uint8_t>() + pieces[i].size()) ++i;
-    size_t off = i * kStride + size_t(q - pieces[i].as<uint8_t>()), len = n;
+    const size_t i = region_of(p);
+    --pieces_[i].live;
+    size_t off = i * kStride + size_t(static_cast<uint8_t*>(p) - pieces_[i].mem->as<uint8_t>()), len = n;
     auto next = free_.lower_bound(off);
     if (next != free_.end() && next->first == off + len) {
       len += next->second;
@@ -1097,7 +1098,61 @@ struct PinnedAlloc : server::HostAlloc {
     }
     free_[off] = len;
   }
-  std::vector<l0::Mem> pieces;
-  size_t bytes_ = 0;
+
+  size_t regions() const override { return pieces_.size(); }
+  size_t held_bytes() const override { return bytes_; }
+  size_t region_of(const void* p) const override {
+    const auto* q = static_cast<const uint8_t*>(p);
+    size_t i = 0;
+    while (!pieces_[i].mem || q < pieces_[i].mem->as<uint8_t>() || q >= pieces_[i].mem->as<uint8_t>() + pieces_[i].bytes) ++i;
+    return i;
+  }
+  size_t region_live(size_t r) const override { return pieces_[r].live; }
+  size_t region_bytes(size_t r) const override { return pieces_[r].mem ? pieces_[r].bytes : 0; }
+  void give_back(size_t r) override {
+    free_.erase(r * kStride);
+    bytes_ -= pieces_[r].bytes;
+    move_ = std::async(std::launch::async, [m = std::move(pieces_[r].mem)]() mutable {
+      m.reset();
+      return std::unique_ptr<l0::Mem>();
+    });
+  }
+  bool take_back() override {
+    if (moving()) return false;
+    if (move_.valid()) {   // the piece asked for before, or none after a give_back or a refusal
+      std::unique_ptr<l0::Mem> m = move_.get();
+      if (m) {
+        pieces_[coming_].mem = std::move(m);
+        bytes_ += pieces_[coming_].bytes;
+        free_[coming_ * kStride] = pieces_[coming_].bytes;
+        return true;
+      }
+    }
+    for (coming_ = 0; coming_ < pieces_.size() && pieces_[coming_].mem; ++coming_) {
+    }
+    if (coming_ == pieces_.size()) return false;
+    move_ = std::async(std::launch::async, [this, n = pieces_[coming_].bytes]() -> std::unique_ptr<l0::Mem> {
+      try {
+        return std::make_unique<l0::Mem>(ctx_, l0::MemKind::HostLocked, n, kUnit);
+      } catch (const std::exception&) {   // the system has none after all
+        return nullptr;
+      }
+    });
+    return false;
+  }
+  bool moving() override {
+    return move_.valid() && move_.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+  }
+
+ private:
+  struct Piece {
+    std::unique_ptr<l0::Mem> mem;   // null: given back
+    size_t bytes = 0, live = 0;     // its size, its allocations
+  };
+  l0::Context& ctx_;
+  std::vector<Piece> pieces_;
+  size_t bytes_ = 0;                // of the pieces held
   std::map<size_t, size_t> free_;   // offset (piece i's from i * kStride) -> length
+  std::future<std::unique_ptr<l0::Mem>> move_;   // a piece on its way back to the system, or coming
+  size_t coming_ = 0;               // the piece take_back() asked for
 };

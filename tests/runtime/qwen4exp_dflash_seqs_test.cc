@@ -30,8 +30,10 @@
 // the next round; K 3, and K mixed 0..7), every kept logits row against the plain steps alone over the same ids.
 // Request 0's rounds alone keep at least floor=PCT % of their drafts (greedy ids stay right whatever the drafter
 // drafts, so only its acceptance shows a broken one).
-//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [floor=PCT] [refused|full]
-// `full` (nothing else run): run_full_pool.
+//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [floor=PCT] [refused|full|cuts|pause|behind]
+// `full` (nothing else run): run_full_pool. `cuts` (nothing else run): run_cuts. `pause` (nothing else run): a request
+// paused in its answer and resumed through cli::SlotsEngineT (pause_check.h). `drive` (nothing else run): run_drive. `behind` (nothing else
+// run): run_behind.
 // `refused` (tp, nothing else run): one card's submit refused by the driver in a request's own split draft, in the batched
 // draft and in the verify over both requests, beside the other card's list where the pair runs together. Each call throws
 // that error, and both requests restored from their snapshots without a reset go on with the clean run's ids.
@@ -62,9 +64,13 @@
 #include "cli/hardware_gate.h"
 #include "cli/qwen4exp_decode.h"
 #include "cli/qwen4exp_dflash.h"
+#include "cli/qwen4exp_slots.h"
 #include "loader/flash_next_dflash.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
+#include "runtime/behind_rounds.h"
+#include "runtime/cut_calls.h"
+#include "runtime/pause_check.h"
 #include "runtime/qwen4exp_rig.h"
 #include "runtime/refuse_submit.h"
 
@@ -331,9 +337,10 @@ int one_list_drafts(rq::Qwen4ExpTpEngine& e, const std::vector<Ids>& prompts) {
     e.prefill(prompts[r]);
     runs.push_back({r, K, 0.0f, 0});
   }
-  if (!e.tap_drafter()->draft_rows_one_pass(runs))
+  // one pass over both session groups: every request, or four of each group
+  if (e.tap_drafter()->draft_passes_of(runs).size() != 1)
     std::erase_if(runs, [&](const auto& x) { return x.slot >= g1 ? x.slot - g1 >= 4 : x.slot >= 4; });
-  CHECK(e.tap_drafter()->draft_rows_one_pass(runs));
+  CHECK_EQ(e.tap_drafter()->draft_passes_of(runs).size(), size_t(1));
   for (const auto& x : runs) all.push_back({x.slot, K, 0.0f, 0});
   const uint32_t n = uint32_t(all.size());
   const auto split = std::find_if(all.begin(), all.end(), [&](const auto& x) { return x.slot >= g1; });
@@ -1067,15 +1074,194 @@ int run_refused(rq::Qwen4ExpTpEngine& e, const Ids& base) {
     e.draft_tap_rows(d);
     check(("the verify over both requests" + on).c_str(), card == 0, card == 1, [&] { e.verify_rows(v); });
   }
+  // a verify over both that outlasts its wait: while it runs neither request is reset nor steps, and restored after it
+  // both write the clean run's ids
+  restored();
+  e.draft_tap_rows(d);
+  const auto error = [](const std::function<void()>& call) {
+    try {
+      call();
+    } catch (const std::exception& x) {
+      return std::string(x.what());
+    }
+    return std::string("NO ERROR");
+  };
+  const uint32_t ms = e.set_timeout(1);
+  const std::string late = error([&] { e.verify_rows(v); }), held = error([&] { e.reset(); });
+  e.set_timeout(ms);
+  bad += late.find("did not finish within 1 ms") == std::string::npos;
+  bad += held.find("is still running after 1 ms") == std::string::npos;
+  const std::array<Run, 2> got = go_on();
+  for (uint32_t r = 0; r < 2; ++r) {
+    const char* x = differs(got[r], clean[r]);
+    std::printf("late: request %u restored after it: %s%s\n", r, x ? "DIFFERS: " : "the clean run's ids and drafts", x ? x : "");
+    bad += x != nullptr;
+  }
+  std::printf("late: the verify: %s\nlate: a reset beside it: %s\n", late.c_str(), held.c_str());
   std::printf("dflash seqs refused: %s\n", bad ? "FAILED" : "OK");
   return bad;
+}
+
+// A prompt read in cut calls beside a decoding request (tests/runtime/cut_calls.h): one pass of at most and of more than
+// the small GEMM's rows, and on two cards two passes in flight.
+template <class E>
+int run_cuts(E& e, const Ids& base) {
+  constexpr bool tp = std::is_same_v<E, rq::Qwen4ExpTpEngine>;
+  const Ids ids(base.begin(), base.begin() + 4032);
+  e.select(1);
+  e.reset();
+  e.prefill(Ids(base.begin(), base.begin() + 500));
+  Run other;
+  CutHooks<E> h;
+  h.prefill = [&](std::span<const uint32_t> s) {
+    e.prefill(Ids(s.begin(), s.end()));
+    return e.pending();
+  };
+  h.run = [&](const typename E::PrefillRunIn& r, uint32_t cap) {
+    if constexpr (tp) e.prefill_runs(std::span(&r, 1), cap);
+    else e.prefill_runs(std::span(&r, 1));
+    if (!r.last) return 0u;
+    e.prefill_head(r.slot);
+    e.select(r.slot);
+    return e.pending();
+  };
+  h.follow = [&](uint32_t) {
+    Run r;
+    rounds(e, r);
+    r.ids.insert(r.ids.end(), r.drafts.begin(), r.drafts.end());
+    return r.ids;
+  };
+  h.beside = [&] { round(e, other); };
+  std::vector<CutCase> cases{{448, 0}, {1344, 0}};
+  if (tp) cases.push_back({2688, 1344});
+  const int bad = cut_calls(e, 0, ids, cases, h);
+  std::printf("dflash seqs cuts: %s\n", bad ? "FAILED" : "OK");
+  return bad;
+}
+template <class E>
+int run_pause(E& e, uint32_t vocab, const Ids& base) {
+  cli::SlotsEngineT<E> se(e, vocab, std::min(7u, e.max_draft()), /*lookup=*/false, /*hooked=*/false, E::kMaxRows, true);
+  const bool ok = pause_check::run(se, Ids(base.begin(), base.begin() + 1500), Ids(base.begin() + 1500, base.begin() + 2200),
+                                   std::min(7u, e.max_draft()));
+  std::printf("qwen4exp_dflash_seqs_test pause: %s\n", ok ? "OK" : "FAILED");
+  return ok ? 0 : 1;
+}
+
+// The drive holds the n-gram reads back longer than a step or a prompt chunk waits for its rows, under server::Scheduler
+// as b70-serve runs it: a prompt's, about 6 s for all of them, and a step's, 2.5 s each, once each request has 20 ids. The
+// call is given up, its requests are computed again, and every id is the one of the run without it, which comes second: a
+// row read once is in the reader's cache. One request on the plain step, then two on the drafts' and the verify's lists.
+template <class E>
+int run_drive(E& e, uint32_t vocab, const Ids& base) {
+  loader::Q4PleReader* const drive = e.model().ple_reader.get();
+  if (!drive) {
+    std::printf("SKIP: the n-gram table is in host memory\n");
+    return 77;
+  }
+  const uint32_t k = std::min(7u, e.max_draft());
+  struct Watched : cli::SlotsEngineT<E> {
+    using cli::SlotsEngineT<E>::SlotsEngineT;
+    uint32_t lost = 0;
+    loader::Q4PleReader* drive = nullptr;
+    bool state_lost(uint32_t slot) override {   // from the first lost request on the drive is fast again
+      const bool l = cli::SlotsEngineT<E>::state_lost(slot);
+      if (l) ++lost, drive->set_read_delay_us(0);
+      return l;
+    }
+  } se(e, vocab, k, /*lookup=*/false, /*hooked=*/true, E::kMaxRows, true);
+  se.drive = drive;
+  constexpr uint32_t kPrompt = 900;
+  pause_check::MallocAlloc alloc;
+  struct Out {
+    std::vector<Ids> ids = std::vector<Ids>(2);
+    std::string error;
+  };
+  enum class Held { No, Prompt, Step };
+  const auto run = [&](uint32_t n, uint32_t text, Held held) {
+    Out r;
+    server::PrefixSlots cache(se, size_t(8) << 30, alloc);
+    server::SchedulerOptions o;
+    o.spec.max_k = n == 1 ? 0 : k;
+    se.set_spec(o.spec.max_k);
+    se.lost = 0;
+    if (held == Held::Prompt) {
+      drive->landed(8192, 0.1);   // the pace of a fast drive: the lists are submitted before the rows have landed
+      drive->set_read_delay_us(unsigned(6'000'000ull * drive->threads() / (uint64_t(kPrompt) * drive->heads())));
+    }
+    server::Scheduler s(se, o, &cache);
+    for (uint32_t i = 0; i < n; ++i) {
+      server::SchedRequest q;
+      const auto at = base.begin() + 400 * text + 200 * i;
+      q.prompt = Ids(at, at + kPrompt);
+      q.max_tokens = 64;
+      q.ignore_eos = true;
+      q.sampling.greedy = true;
+      q.on_token = [&r, i](uint32_t id) {
+        r.ids[i].push_back(id);
+        return true;
+      };
+      q.on_done = [&r](const server::Finish& f) { r.error += f.error; };
+      CHECK(s.submit(std::move(q)) != nullptr);
+    }
+    bool armed = held != Held::Step;
+    while (s.waiting() != 0 || s.active() != 0) {
+      if (!armed && r.ids[0].size() >= 20 && (n == 1 || r.ids[1].size() >= 20)) {
+        drive->set_read_delay_us(2'500'000);
+        armed = true;
+      }
+      s.tick();
+    }
+    drive->set_read_delay_us(0);
+    return r;
+  };
+  bool ok = true;
+  uint32_t text = 0;
+  for (const uint32_t n : {1u, 2u})
+    for (const Held held : {Held::Prompt, Held::Step}) {
+      const Out got = run(n, text, held);
+      const uint32_t lost = se.lost;
+      const Out want = run(n, text, Held::No);
+      ++text;
+      CHECK(want.error.empty() && want.ids[0].size() == 64 && want.ids[1].size() == (n == 1 ? 0u : 64u));
+      const bool same = got.error.empty() && got.ids == want.ids;
+      std::printf("drive: %u request%s, the rows of %s too late: %s, %s%s%s\n", n, n == 1 ? "" : "s",
+                  held == Held::Prompt ? "a prompt" : "a step", lost ? "computed again" : "NOT GIVEN UP",
+                  same ? "the same ids" : "OTHER IDS",
+                  got.error.empty() ? "" : ": ", got.error.c_str());
+      ok &= same && lost != 0;
+    }
+  std::printf("qwen4exp_dflash_seqs_test drive: %s\n", ok ? "OK" : "FAILED");
+  return ok ? 0 : 1;
+}
+
+// run_behind's requests: a 700-id prompt each (tests/runtime/behind_rounds.h).
+template <class E>
+int run_behind(E& e, const Ids& base) {
+  const uint32_t n = e.seqs();
+  std::vector<std::vector<uint32_t>> mixes = {std::vector<uint32_t>(n, 3), std::vector<uint32_t>(n, 1)};
+  if (n == 2) mixes.push_back({7, 7});   // the lists of 8 rows a request
+  if (n == 3) mixes.push_back({3, 7, 3});
+  using Runs = std::vector<runtime::TapDrafter::DraftRun>;
+  const auto runs = [](const Runs& d) {
+    std::vector<typename E::DraftRun> v;
+    for (const auto& x : d) v.push_back({x.slot, x.k, x.temperature, x.seed});
+    return v;
+  };
+  return runtime::behind_rounds(
+      e, n, mixes, e.tap_drafter()->ring_bytes(), e.model().desc.vocab, e.model().desc.vocab_used,
+      [&](uint32_t r) {
+        const uint32_t from = (n > 8 ? 128 : 256) * r;
+        e.prefill(Ids(base.begin() + from, base.begin() + from + 700));
+      },
+      [&](const Runs& d) { e.draft_tap_rows(runs(d)); }, [&](const Runs& d) { return e.draft_behind(runs(d)); },
+      [&](uint32_t r) -> const runtime::dflash::DFlashDraftOut& { return e.tap_readback(r); });
 }
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 5) {
     std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> one|tp [weights-cache-dir] [seqs:N] [kv8] "
-                 "[int8] [floor=PCT] [refused]\n",
+                 "[int8] [floor=PCT] [refused|full|cuts|pause|behind]\n",
                  argv[0]);
     return 2;
   }
@@ -1105,7 +1291,7 @@ int main(int argc, char** argv) {
   a.max_len = cli::MaxLenArg{false, 16384};
   a.host_experts = rq::CpuExperts::Mode::Off;
   double floor = 0;
-  bool refused = false, full_pool = false;
+  bool refused = false, full_pool = false, cuts = false, pause = false, slow_drive = false, behind = false;
   for (int i = 5; i < argc; ++i) {
     const std::string x = argv[i];
     if (x.rfind("seqs:", 0) == 0)
@@ -1116,6 +1302,14 @@ int main(int argc, char** argv) {
       refused = true;
     else if (x == "full")
       full_pool = true;
+    else if (x == "cuts")
+      cuts = true;
+    else if (x == "pause")
+      pause = true;
+    else if (x == "drive")
+      slow_drive = true;
+    else if (x == "behind")
+      behind = true;
     else if (x == "kv8")
       a.kv8 = true;
     else if (x == "int8")
@@ -1135,7 +1329,7 @@ int main(int argc, char** argv) {
     CHECK(base.size() >= std::max<size_t>({3000, last * step + 1500, last * (step + grow) + 700}));
   }
   const loader::Q4PleHost ple(loader::q4_ple_dir(snap));
-  a.cards = mode == "one" ? 1 : cli::hardware_gate().cards;
+  a.cards = mode == "one" ? 1 : cli::hardware_gate(cli::Parallel::Tp).cards;
   if (a.cards < 2 && mode != "one") {
     std::printf("SKIP: two cards\n");
     return 77;
@@ -1168,6 +1362,10 @@ int main(int argc, char** argv) {
     e.prepare_prefill();
     if (refused) return run_refused(e, base) ? 1 : 0;
     if (full_pool) return run_full_pool(e, base) ? 1 : 0;
+    if (cuts) return run_cuts(e, base) ? 1 : 0;
+    if (pause) return run_pause(e, full.vocab, base) ? 1 : 0;
+    if (slow_drive) return run_drive(e, full.vocab, base);
+    if (behind) return run_behind(e, base) ? 1 : 0;
     return run(e, drafter.d, ck->desc(), f, base, floor) ? 1 : 0;
   }
   runtime::PipelineOptions opt;
@@ -1177,5 +1375,9 @@ int main(int argc, char** argv) {
   CHECK(e.rows_built());
   e.prepare_prefill();
   if (full_pool) return run_full_pool(e, base) ? 1 : 0;
+  if (cuts) return run_cuts(e, base) ? 1 : 0;
+  if (pause) return run_pause(e, full.vocab, base) ? 1 : 0;
+  if (slow_drive) return run_drive(e, full.vocab, base);
+  if (behind) return run_behind(e, base) ? 1 : 0;
   return run(e, drafter.d, ck->desc(), f, base, floor) ? 1 : 0;
 }

@@ -56,7 +56,7 @@ struct ProfileEvents {
 struct CapturedStep {
   l0::CmdList list;                                            // closed; in order but for its groups (l0::CmdList::group)
   size_t kernel_count = 0;                                     // 774 at M = 1
-  std::map<std::string, std::unique_ptr<l0::Module>> modules;  // by variant name
+  std::map<std::string, std::shared_ptr<l0::Module>> modules;  // by variant name
   std::vector<std::unique_ptr<l0::Kernel>> kernels;            // append order
   // One per launch, walk order: "L<layer> <kernel> <variant>", and
   // "-- <kernel> <variant>" for the six token-boundary launches that belong to
@@ -290,7 +290,16 @@ struct BatchRowsBind {
   // sequence's keys once instead of once a row. Bound where the engine has the wide lists (their binaries,
   // attn_blocks theirs); false: attn_v2's row build.
   bool dpas = false;
+  // a list whose requests' rows are draft trees (runtime/draft_tree.h): the rows' table (TreeRow, one a list row, shared)
+  // and the delta-net step's saved states (tree_states_bytes; free while the layers run). It binds the TREE builds of the
+  // attention, the delta-net prep and step (rows_trees_built) - on DPAS, with the pending rows. Null: chains.
+  const void* tree = nullptr;
+  void* tree_x = nullptr;
 };
+// The TREE builds the row lists of draft trees bind for this card's heads, and whether the build has them all.
+std::vector<std::string> rows_tree_names(const model::ModelDesc& d, bool kv8);
+bool rows_trees_built(const model::ModelDesc& d, bool kv8);
+size_t tree_states_bytes(const model::ModelDesc& d, uint32_t M);
 // `prof` (probes only, probe_pool_speed --profile-rows): per-launch events exactly as build's - an observer only.
 CapturedStep build_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const BatchRowsBind& br,
                         uint32_t M, ProfileEvents* prof = nullptr);

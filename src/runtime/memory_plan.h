@@ -54,8 +54,9 @@ struct DrafterPlan {
   // and readback (runtime/dflash/dflash_buffers.h); every further sequence slot holds its own.
   size_t session_fixed = 0, session_per_position = 0;
   // beside several sequence slots, the batched draft's row tables and the row lists' taps (once); past
-  // kernels::dflash::kSeqs slots the tables at eight blocks add rows_eight.
-  size_t rows = 0, rows_eight = 0;
+  // kernels::dflash::kSeqs slots the tables at eight blocks add rows_eight, past kSeqsWide those at sixteen and the
+  // second rows projection's rows_sixteen.
+  size_t rows = 0, rows_eight = 0, rows_sixteen = 0;
   // a block of 16 (DSpine): one sequence's 16-row tap list at bf16 KV - on a tp card its 32-row landing
   bool wide_block = false;
   bool on() const { return weights != 0; }
@@ -115,7 +116,7 @@ struct MemoryPlan : MemoryComponents {
   // the RoPE table and the head's KV are at it), every sequence's reach (the per-request cap), and the further
   // sequences' state, inside decode_state - SlotDims (rings, control blocks, the page table, the GDN states without
   // MTP or on the pending rows) and with MTP their hh rows (off the pending rows their GDN states) in MtpBuffers.
-  // Empty / 0 for one sequence: plan() itself. The MTP head's snapshot staging (EngineSizes::snap_stage) is one for
+  // One sequence (plan() itself): no slot_lens, and in slot_state only what its row lists read beside a drafter. The MTP head's snapshot staging (EngineSizes::snap_stage) is one for
   // every sequence, in decode_state.
   std::vector<uint32_t> slot_lens;
   size_t slot_state = 0;

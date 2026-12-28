@@ -3,6 +3,7 @@
 #include "common/copy_chunks.h"
 #include "l0/error.h"
 #include "l0/event.h"
+#include "l0/in_flight.h"
 #include "l0/kernel.h"
 
 namespace l0 {
@@ -54,7 +55,9 @@ CmdList CmdList::regular_grouped(Context& ctx, uint32_t ordinal) {
 }
 
 CmdList::~CmdList() {
-  if (l_) zeCommandListDestroy(l_);
+  if (!l_) return;
+  if (!immediate_) lists_in_flight().destroyed(l_);
+  zeCommandListDestroy(l_);
 }
 CmdList::CmdList(CmdList&& o) noexcept
     : l_(o.l_), immediate_(o.immediate_), grouped_(o.grouped_), in_group_(o.in_group_), pending_(o.pending_) {

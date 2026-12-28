@@ -408,6 +408,9 @@ def ink_bytes(what, rows, reqs, depth, t, cand, full_head):
         return g, F * (mean([a if qkv == 3 else m for _, c, a, m in vis if c]) + qkv * 2) + qkv * 2 * B, 0
     if entry.endswith("blend_norm"):   # the mixed rows, the messages and the gates in
         return g, qkv * (F * 4 + B), 0
+    if entry == "ink_controller":   # a controller as one launch: the states and the messages in, the down's and the
+        # two gates' weights, the normed rows out
+        return g, F * (mean([a if qkv == 3 else m for _, c, a, m in vis if c]) + qkv) + qkv * (4 * H * 64 * 2 + B), 0
     return g, F * 2, 0
 
 

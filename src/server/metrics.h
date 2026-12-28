@@ -52,6 +52,17 @@ struct Counter {
 // A finished request's reasons, as vLLM's finished_reason label names them.
 inline constexpr const char* kFinishedReasons[] = {"stop", "length", "abort", "error", "repetition"};
 
+// The cumulative counters GET /v1/telemetry shows (Metrics::counters()): the token totals, the finished reasons'
+// counts (kFinishedReasons' order), the prefix cache's queries and hits, and the speculative drafts and accepted
+// ids (draft tokens and kept ids, so their ratio is the acceptance) - summed over the series when --api-keys names
+// keys (each key's series its own).
+struct Counters {
+  uint64_t prompt_tokens = 0, generation_tokens = 0;
+  uint64_t finished[std::size(kFinishedReasons)] = {};
+  uint64_t prefix_queries = 0, prefix_hits = 0;
+  uint64_t spec_drafts = 0, spec_accepted = 0;
+};
+
 // A counter per finished reason, labelled finished_reason.
 struct ReasonCounters {
   static constexpr const char* kType = "counter";
@@ -123,12 +134,11 @@ class Metrics {
   // A speculative iteration: the drafts verified and the ones kept.
   void spec_step(uint32_t drafted, uint32_t kept, const std::string& key = "");
   void inter_token(double seconds, const std::string& key = "");
-  // The serial server's KV in use: the request's positions over its context (0 between requests).
-  void set_kv_usage(double share) { kv_usage_.store(share, std::memory_order_relaxed); }
-  double kv_usage() const { return kv_usage_.load(std::memory_order_relaxed); }
 
   // `trace_spans_dropped`: --otlp-traces-endpoint's spans the full export queue dropped (b70:trace_spans_dropped_total).
   std::string text(const State& s, std::optional<uint64_t> trace_spans_dropped = std::nullopt) const;
+  // The cumulative counters the telemetry shows, summed over the series (Counters).
+  Counters counters() const;
 
   static constexpr uint32_t kSpecPositions = PositionCounters::kPositions;   // per-position acceptance counted up to here
 
@@ -175,7 +185,6 @@ class Metrics {
 
   std::string labels_;   // model_name="...",engine="0"
   std::string parallel_;
-  std::atomic<double> kv_usage_{0};
   uint32_t max_model_len_;
   bool keyed_;
   mutable std::mutex mu_;   // the keyed series' list (a set, once made, is never moved or dropped)

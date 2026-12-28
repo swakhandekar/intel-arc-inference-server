@@ -2,7 +2,7 @@
 //   1. JSON Schema to grammar: texts that follow the schema are accepted, ones that do not are refused;
 //   2. the mask: a row's bits are allows() over every id, the sorted walk against one token at a time;
 //   3. the output grammar: the reasoning free up to its close, then the JSON and the EOS; calls in place of the JSON,
-//      a strict tool's Qwen XML parameters held to its schema;
+//      a strict tool's Qwen XML parameters held to its schema; the same over a reply of messages (Muse, Inkling);
 //   4. the sampler: a refused id is never drawn, the candidate rows decide a constrained row exactly as the whole row
 //      does (or hand it to the whole row), and a draft the grammar refuses ends the acceptance there, the corrected id
 //      drawn from the masked row;
@@ -37,6 +37,7 @@ struct Vocab {
   std::vector<uint8_t> marker;
   std::map<std::string, uint32_t> id;
   uint32_t eos = 0, think_open = 0, think_close = 0, call_open = 0, call_close = 0;
+  uint32_t start = 0, end = 0, message = 0, thinking = 0, text = 0, invoke = 0;   // a reply of messages
   std::shared_ptr<const TokenTable> table;
 
   uint32_t add(const std::string& b, bool m = false) {
@@ -58,6 +59,12 @@ struct Vocab {
     think_close = add("</think>", true);
     call_open = add("<tool_call>", true);
     call_close = add("</tool_call>", true);
+    start = add("<|start|>", true);
+    end = add("<|eom|>", true);
+    message = add("<|message|>", true);
+    thinking = add("<|content_thinking|>", true);
+    text = add("<|content_text|>", true);
+    invoke = add("<|content_invoke_tool_json|>", true);
     table = TokenTable::make(bytes, marker);
   }
   // `text` as the longest pieces from the left (markers never)
@@ -264,6 +271,108 @@ void output_cases() {
   CHECK(!walks(g2, seq({{v.think_close}, {v.call_open}, v.encode("\n<function=get_weather>\n<parameter=nope>")})));
 }
 
+// Replies written as messages (Muse Glimmer 1.5) and blocks (Inkling 2 Mini): the JSON answer, strict calls, a required
+// call, and the prompts that end inside the answer.
+void message_cases() {
+  const Vocab& v = vocab();
+  using Ids = std::vector<uint32_t>;
+  const auto seq = [](std::vector<Ids> parts) {
+    Ids out;
+    for (const Ids& p : parts) out.insert(out.end(), p.begin(), p.end());
+    return out;
+  };
+  server::OutputSpec base;
+  base.out.schema = ojson::parse(R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})");
+  base.out.strict = true;
+  base.out.strict_tools = {"get_weather"};
+  base.tools = ojson::parse(R"([{"type":"function","function":{"name":"get_weather","strict":true,"parameters":{
+      "type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}},
+      {"type":"function","function":{"name":"free_tool","parameters":{"type":"object"}}},
+      {"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]}])");
+  base.markers.eos = {v.eos};
+  base.markers.start = v.start;
+  base.markers.end = v.end;
+  const Ids json = v.encode(R"({"city": "Paris"})"), prose = v.encode("hello world");
+  for (const bool muse : {true, false}) {
+    server::OutputSpec spec = base;
+    spec.calls = muse ? server::CallSyntax::MuseMessages : server::CallSyntax::InklingBlocks;
+    if (muse) spec.markers.message = v.message;
+    else spec.markers.thinking = v.thinking, spec.markers.text = v.text, spec.markers.invoke = v.invoke;
+    // a message from where the reply begins, and the close that lets another one follow or ends the reply
+    const auto msg = [&](const std::string& to, const Ids& body) {
+      if (muse) return seq({v.encode(" to=" + to), {v.message}, body});
+      return seq({{v.start}, {to == "self" ? v.thinking : v.text}, body, {v.end}});
+    };
+    const Ids more = muse ? seq({{v.end}, {v.start}, v.encode("assistant")}) : Ids{}, done = {v.eos};
+    const auto call = [&](const std::string& name, const std::string& muse_body, const std::string& ink_body) {
+      return muse ? seq({v.encode(" to=" + name), {v.message}, v.encode(muse_body)})
+                  : seq({{v.start}, v.encode(name), {v.invoke}, v.encode(ink_body), {v.end}});
+    };
+    const std::string open = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n",
+                      close = "</atem:invoke>\n</atem:function_calls>";
+    const Ids good = call("get_weather", open + "<atem:parameter name=\"city\">Paris, the <b>city</b></atem:parameter>\n"
+                                         "<atem:parameter name=\"days\">3</atem:parameter>\n" + close,
+                          R"({"name":"get_weather","args":{"city":"Paris","days":3}})");
+    const Ids no_city = call("get_weather", open + "<atem:parameter name=\"days\">3</atem:parameter>\n" + close,
+                             R"({"name":"get_weather","args":{"days":3}})");
+    const Ids bad_days = call("get_weather", open + "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                                             "<atem:parameter name=\"days\">x</atem:parameter>\n" + close,
+                              R"({"name":"get_weather","args":{"city":"Paris","days":"x"}})");
+    const Ids loose = call("free_tool", "anything {at all", "anything {at all");
+    const Ids think = msg("self", prose);
+
+    // no tools: any reasoning, then the JSON alone
+    spec.out.json = true;
+    auto g = server::output_grammar(spec);
+    CHECK(walks(g, seq({msg("user", json), done})));
+    CHECK(walks(g, seq({think, more, think, more, msg("user", json), done})));
+    CHECK(!walks(g, seq({think, done})));
+    CHECK(!walks(g, msg("user", prose)));
+    CHECK(!walks(g, seq({msg("user", json), more, msg("user", json)})));
+    CHECK(!walks(g, good));
+    if (muse) CHECK(!walks(g, msg("commentary", prose)));
+
+    // with tools: calls in place of the JSON
+    spec.calls_allowed = true;
+    g = server::output_grammar(spec);
+    CHECK(walks(g, seq({think, more, msg("user", json), done})));
+    CHECK(walks(g, seq({think, more, good, done})));
+    CHECK(walks(g, seq({good, more, loose, done})));
+    CHECK(!walks(g, seq({good, more, msg("user", json)})));
+    CHECK(!walks(g, no_city));
+    CHECK(!walks(g, bad_days));
+    CHECK(!walks(g, call("other", "x", "x")));
+    if (muse) CHECK(walks(g, seq({call("files.read", "x", ""), done})));
+
+    // the prompt ended inside the answer
+    server::OutputSpec inside = spec;
+    inside.in_answer = true;
+    CHECK(server::output_grammar_key(inside) != server::output_grammar_key(spec));
+    g = server::output_grammar(inside);
+    CHECK(walks(g, muse ? seq({json, done}) : seq({json, {v.end}, done})));
+    CHECK(!walks(g, prose));
+
+    // no response_format: free text, the strict tool's calls held
+    spec.out.json = false;
+    spec.out.schema = nullptr;
+    g = server::output_grammar(spec);
+    CHECK(walks(g, seq({think, more, msg("user", prose), done})));
+    CHECK(walks(g, seq({think, more, msg("user", prose), more, good, done})));
+    CHECK(walks(g, seq({think, done})));
+    CHECK(!walks(g, seq({think, more, bad_days})));
+
+    // a required call: no end before it, and a message the server closes empty for it
+    spec.call_required = true;
+    g = server::output_grammar(spec);
+    CHECK(!walks(g, seq({think, done})));
+    CHECK(walks(g, seq({think, more, good, done})));
+    CHECK(walks(g, muse ? seq({v.encode(" to=get_w"), {v.message}, more, good, done})
+                        : seq({{v.start}, v.encode("get_w"), {v.end}, good, done})));
+    CHECK(!walks(g, muse ? seq({v.encode("hello"), {v.message}}) : seq({{v.start}, v.encode("hello")})));
+    CHECK(!walks(g, seq({think, more, no_city})));
+  }
+}
+
 // Logits over the vocabulary with a seeded spread; `favour` ids lifted to the top in order.
 std::vector<float> logits_row(std::mt19937& rng, const std::vector<uint32_t>& favour = {}) {
   std::normal_distribution<float> n(0.0f, 2.0f);
@@ -451,6 +560,7 @@ int main() {
   schema_cases();
   mask_cases();
   output_cases();
+  message_cases();
   sampler_cases();
   refusal_cases();
   std::printf("structured_output_test: ok\n");

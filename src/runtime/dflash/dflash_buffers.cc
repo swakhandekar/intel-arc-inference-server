@@ -97,6 +97,12 @@ void DFlashBuffers::add_sessions(l0::Context& ctx, uint32_t n) {
     seqs_host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, r.seqs);
     proj_seqs_host = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, r.proj_seqs);
     rows_taps = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, r.rows_taps);
+    if (cand_host && n > kernels::dflash::kSeqs) {
+      seqs_host1 = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, r.seqs);
+      cand_host1 = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.cand);
+      unary_host1 = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, sz.unary);
+      for (l0::Mem* m : {seqs_host1.get(), cand_host1.get(), unary_host1.get()}) std::memset(m->ptr(), 0, m->size());
+    }
     std::memset(seqs_host->ptr(), 0, r.seqs);
     std::memset(proj_seqs_host->ptr(), 0, r.proj_seqs);
     l0::CmdList imm = l0::CmdList::immediate(ctx);

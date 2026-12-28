@@ -172,8 +172,26 @@ l0::CmdList& Engine::snap_end() {
   return *snap_end_;
 }
 
+l0::CmdList& Engine::snap_rows() {
+  if (!snap_rows_) snap_rows_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  return *snap_rows_;
+}
+
 void Engine::snap_beside_wait() {
   if (snap_end_) snap_end_->host_synchronize();
+  if (snap_rows_) snap_rows_->host_synchronize();
+  if (kv_store_) kv_store_->host_synchronize();   // a prompt call's own (overlap_kv_), where it failed before their end
+}
+
+void Engine::snap_state_wait() {
+  for (const SnapTensor t : kTensors)
+    if (drafter_tensor(t) && kind_of(t) == Kind::Positioned && snapshot_buffer(t) != nullptr)
+      return snap_beside_wait();   // the MTP head's rows: the next call may rewrite the last
+  if (snap_end_) snap_end_->host_synchronize();
+}
+
+bool Engine::snap_beside_done() {
+  return (!snap_end_ || snap_end_->host_synchronize(0)) && (!snap_rows_ || snap_rows_->host_synchronize(0));
 }
 
 void Engine::save_state(void* host) {
@@ -203,7 +221,9 @@ void Engine::load_state(const void* host, uint32_t pos) {
   auto list = l0::CmdList::immediate_async(ctx_);
   const auto* h = static_cast<const std::byte*>(host);
   for (const SnapRun& r : state_runs(pos)) {
-    list.copy(static_cast<std::byte*>(r.mem->ptr()) + r.offset, h, r.bytes);
+    auto* to = static_cast<std::byte*>(r.mem->ptr()) + r.offset;
+    if (r.zero) list.fill(to, 0, r.bytes);   // positions before 0: zeros, written on the card
+    else list.copy(to, h, r.bytes);
     h += r.bytes;
   }
   list.host_synchronize();
@@ -218,7 +238,7 @@ void Engine::save_kv(uint32_t begin, uint32_t end, void* host) {
   queue_.synchronize();
   if (pool_) flush_rows();
   if (overlap_kv_ && !kv_store_) kv_store_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
-  l0::CmdList& list = overlap_kv_ ? *kv_store_ : snap_end();
+  l0::CmdList& list = overlap_kv_ ? *kv_store_ : snap_rows();
   auto* h = static_cast<std::byte*>(host);
   for (const SnapRun& r : kv_runs(begin, end)) {
     list.copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);

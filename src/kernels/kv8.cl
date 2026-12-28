@@ -112,24 +112,6 @@
                  (KV8_FLASH && ((defined(KV8_PAIR) && KV8_PAIR) || (defined(KV8_SPLIT) && KV8_SPLIT))))
 #error "kv8 KV8_I8S: the prefill writer (KV8_PREP, PF 1), the pair flash (KV8_PAIR) and the split flash (KV8_SPLIT) only"
 #endif
-// KV8_OWN (undefined on every other command line): the l0-int8 prompt pass's attention reads the chunk's
-// own rows as bf16, older rows from the int8 cache, where it scores in bf16 - a split chunk (a whole chunk scores by
-// int8 DPAS, KV8_I8S, its K int8 by design). The writer (PF = 1, bf16 q) also stores rne_bf16 of each rotated K / V
-// row into the widened scratch (kr, vr) at the row's position; the split readers take `own` (the chunk's first
-// position) and use scale 1 for keys at or past it, whose scratch rows are those bf16 values. The raw split widens
-// only the rows before `own`. Every other value and order is the build without it.
-#ifndef KV8_OWN
-#define KV8_OWN 0
-#endif
-#if KV8_OWN && (KV8_I8S || !((KV8_PREP && defined(PF) && PF && !defined(BATCH_ROWS)) || KV8_FLASH))
-#error "kv8 KV8_OWN: the prefill writer (PF = 1, bf16 q) and the raw split flash reader only"
-#endif
-#if KV8_OWN
-#define KV8_SC(key, x) ((key) >= own ? 1.0f : (x))
-#else
-#define KV8_SC(key, x) x
-#endif
-
 // PREP_SG (on for every prompt-pass writer, KV8_PREP with PF = 1, unless the command line sets it 0): the writer one
 // sub-group a (head, row), its header at the kernel.
 #ifndef PREP_SG
@@ -275,7 +257,7 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 //     attn_prep's RUNS (its header): ctrl1.., pages1.., run_r0 and run_n after the other arguments; row m at row
 //     m - run_r0[z] of its request z (RoPE, the K / V row, the limit), at row m of the partials, attn_q and attn_gate.
 // ---------------------------------------------------------------------------
-#if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || PF || KV8_OWN || KV8_I8S)
+#if defined(RUNS) && (!defined(KV_PAGED) || defined(BATCH_ROWS) || PF || KV8_I8S)
 #error "attn_prep_kv8 RUNS: the decode pool form (KV_PAGED)"
 #endif
 #ifdef RUNS
@@ -451,9 +433,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #if KV8_I8S
                             , __global float* restrict q_scale
 #endif
-#if KV8_OWN
-                            , __global ushort* restrict kr, __global ushort* restrict vr
-#endif
 #ifdef KV_PAGED
                             , __global const uint* restrict pages
 #endif
@@ -558,11 +537,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
     for (uint j = 0; j < SGJ; ++j) v[j] = bf16f(rne_bf16(v[j]));
     sg_rotate(v, l);
     sg_store(v, l, kv_v + row * HD, v_scale + row);
-#if KV8_OWN
-    const size_t own_row = ((size_t)(pos + m) * KV_HEADS + h) * HD;   // the scratch's sequence position
-    sg_out16(kr + own_row, o);
-    sg_out16(vr + own_row, v);
-#endif
   }
 }
 #else  // PREP_SG
@@ -577,9 +551,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
                             __global ushort* restrict k_scale, __global ushort* restrict v_scale
 #if KV8_I8S
                             , __global float* restrict q_scale
-#endif
-#if KV8_OWN
-                            , __global ushort* restrict kr, __global ushort* restrict vr
 #endif
 #ifdef BATCH_ROWS
                             , __global const uint* restrict rows
@@ -696,11 +667,6 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
     const float vb = bf16f(rne_bf16(qkv_sum(qkv_partials, m, V_OFF + (size_t)h * HD + i)));
     const float yv = kv8_rotate(vb, i, xch);
     kv8_store(yv, i, red, kv_v + row * HD, v_scale + row);
-#if KV8_OWN
-    const size_t own_row = ((size_t)(pos + m) * KV_HEADS + h) * HD + i;   // the scratch's sequence position
-    kr[own_row] = rne_bf16(yk);
-    vr[own_row] = rne_bf16(yv);
-#endif
   }
 }
 #endif  // PREP_SG
@@ -1462,12 +1428,6 @@ __kernel void kv8_widen(__global const char* restrict K,
 #ifndef KV8_SPLIT
 #define KV8_SPLIT 0
 #endif
-#if KV8_OWN && !(KV8_SPLIT && KV8_RAW)
-#error "kv8 KV8_OWN: the raw split form only (a whole chunk on the int8 pass scores by int8, KV8_I8S)"
-#endif
-#if FOLD && KV8_OWN
-#error "kv8 FOLD: no KV8_OWN - a split chunk reads the rows a whole chunk does"
-#endif
 #if KV8_I8S && QREG
 #error "kv8 KV8_I8S: QREG 0"
 #endif
@@ -1483,12 +1443,6 @@ __kernel void kv8_widen(__global const char* restrict K,
 // at a time, just before their K - the same reads and DPAS in the same order, 2 of the 16 A operands in registers in
 // place of all 16.
 #define KV8_QLATE (FOLD && !KV8_SPLIT && !KV8_PAIR && !KV8_I8S && !QREG)
-// The reader's KV8_OWN argument, after its own: `own`.
-#if KV8_OWN
-#define KV8_OWN_ARGS , uint own
-#else
-#define KV8_OWN_ARGS
-#endif
 #if KV8_PAIR
 // KV8_PAIR=1 (long-context prefill over the widened rows): pf_flash_attn.cl's PAIR form (its comment is the contract:
 // two sub-groups share 16 query rows of one head, scores by key-atom pair, row maxima through SLM, sub-group 0 hands
@@ -1803,7 +1757,7 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
                                 __global const KV8_VALUE* restrict Vc,
                                 __global const ushort* restrict Vs,
                                 __global float* restrict O, uint pos, uint C, uint rows,
-                                __global float* restrict ML, uint span KV8_OWN_ARGS
+                                __global float* restrict ML, uint span
 #ifdef KV_PAGED
                                 , __global const uint* restrict pages
 #endif
@@ -2045,12 +1999,12 @@ __kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
       const uint key = t0 + 16u * b + l;
       const bool live = key < depth;
 #ifndef KV_PAGED
-      const float sk = live ? KV8_SC(key, kv8_flash_scale(Ks, (size_t)key * KV8F_KVU + j)) : 0.0f;
-      svl[b] = live ? KV8_SC(key, kv8_flash_scale(Vs, (size_t)key * KV8F_KVU + j)) : 0.0f;
+      const float sk = live ? kv8_flash_scale(Ks, (size_t)key * KV8F_KVU + j) : 0.0f;
+      svl[b] = live ? kv8_flash_scale(Vs, (size_t)key * KV8F_KVU + j) : 0.0f;
 #else
       const size_t krow = ppr + (key - pgs);
-      const float sk = live ? KV8_SC(key, kv8_flash_scale(Ks, krow * KV8F_KVU + j)) : 0.0f;
-      svl[b] = live ? KV8_SC(key, kv8_flash_scale(Vs, krow * KV8F_KVU + j)) : 0.0f;
+      const float sk = live ? kv8_flash_scale(Ks, krow * KV8F_KVU + j) : 0.0f;
+      svl[b] = live ? kv8_flash_scale(Vs, krow * KV8F_KVU + j) : 0.0f;
 #endif
 #define MASK(r) sacc[b].s##r = (key <= pos + r0 + r && live) ? (sacc[b].s##r * sk) * SCORE_SCALE : -INFINITY;
       MASK(0) MASK(1) MASK(2) MASK(3) MASK(4) MASK(5) MASK(6) MASK(7)

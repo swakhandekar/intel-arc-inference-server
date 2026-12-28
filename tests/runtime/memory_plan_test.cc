@@ -138,8 +138,8 @@ void check_spec6_line() {
   CHECK_EQ(p.decode_state, size_t{150994944 + 31457280 + 832} + 2 * (68652864 - 50724864 + 6340608));
   CHECK_EQ(p.decode_state, size_t{230990272});
   // l0-int8's short chunks walk the slab (lazy); int8 0.085 GB (every prompt linear's column scales).
-  // + a pass's 8 head rows and the split flash's partials (64 spans x 24 q-heads x 128 rows x 258 floats)
-  CHECK_EQ(p.prefill_scratch, size_t{700563352} + 35651584 + 125829120 + 8 * 5120 * 2 + 202899456);
+  // + a pass's head rows and the split flash's partials (64 spans x 24 q-heads x 128 rows x 258 floats)
+  CHECK_EQ(p.prefill_scratch, size_t{700563352} + 35651584 + 125829120 + runtime::kMaxPassRuns * 5120 * 2 + 202899456);
   // flash attention, no MTP: the slab, a||b's GEMM slabs and the split's partials
   CHECK_EQ(p.prefill_lazy, size_t{35651584} + 125829120 + 202899456);
   CHECK_EQ(p.int8, size_t{84680704});
@@ -160,9 +160,9 @@ void check_paths() {
   // no GDN slots (the lists keep the rows pending); one snapshot staging instead (EngineSizes::snap_stage)
   CHECK_EQ(mtp.mtp_buffers, runtime::MtpDims::sizes(65536, q).total() - size_t{3} * 150994944);
   const size_t stage = runtime::EngineDims::sizes(q, runtime::default_kv_cache(), 1, true, false).snap_stage;
-  // + a prompt pass's further runs' rows 0 (runtime::kMaxPassRuns - 1)
+  // + a prompt pass's further parts' rows 0 (runtime::kMaxPassParts - 1)
   CHECK_EQ(mtp.mtp_hidden, runtime::mtp_prefill_hidden_bytes(q, runtime::PrefillScratchDims::kCDefault) +
-                               (runtime::kMaxPassRuns - 1) * size_t{q.hidden} * 2);
+                               (runtime::kMaxPassParts - 1) * size_t{q.hidden} * 2);
   // with the head on bf16 KV the decode scratch holds the deep verify lists' 64 rows, not 16.
   CHECK_EQ(mtp.deep, size_t{103022592 + 150994944 + 47185920});   // Engine's, with the head
   // + the verify lists' head choice word (64 B, EngineSizes::head_gate) and the snapshot staging

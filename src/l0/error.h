@@ -29,11 +29,23 @@ struct Error : std::runtime_error {
 [[noreturn]] void work_stuck(const char* call, ze_result_t r);
 [[noreturn]] void end_process(const char* call, ze_result_t r);
 
+// A wait for a card that lasts: from its first second on, asked every second, it says once a minute that the machine
+// swaps meanwhile - the driver has then stopped the card for the server's host buffers.
+class LateWait {
+ public:
+  void second();
+
+ private:
+  uint32_t seconds_ = 0;
+  uint64_t moved_ = 0;
+};
+
 // `wait(timeout_ns)`, a driver's host wait, in pieces of a second: a wait for one card ends with CardFault soon after
 // another thread met a fault, however long its own bound is.
 template <class F>
 ze_result_t wait_in_pieces(uint64_t timeout_ns, F wait) {
   constexpr uint64_t kPiece = 1'000'000'000;
+  LateWait late;
   for (uint64_t left = timeout_ns;;) {
     const uint64_t t = std::min(left, kPiece);
     const ze_result_t r = wait(t);
@@ -41,6 +53,7 @@ ze_result_t wait_in_pieces(uint64_t timeout_ns, F wait) {
     if (left != UINT64_MAX) left -= t;
     if (left == 0) return r;
     common::throw_if_faulted();
+    late.second();
   }
 }
 

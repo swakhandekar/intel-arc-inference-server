@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
@@ -35,6 +36,7 @@ namespace runtime::qwen4exp {
 struct GdnChunkBuffers {
   uint32_t k_heads = 16, v_heads = 48;   // a tensor-parallel card's 8 / 24 (its 5120 conv channels)
   bool gate_silu = false;                // the head's silu output gate (pf_gated_head _OB), else sigmoid (_SIG_OB)
+  std::string intra;                     // the intra-chunk launch's binary (prefill::gdn_intra_variant); empty: pf_gdn_intra
   const void* qkvz = nullptr;
   bool qkvz_bf16 = false;
   const float* ab = nullptr;

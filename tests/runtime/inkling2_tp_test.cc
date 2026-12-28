@@ -10,7 +10,8 @@
 // the prompt-end snapshot (a repeated prompt, nothing prefilled) the plain ids equal the cold run's; the prompt cut off
 // the 64-grid in two calls: the logits and first id of one call; the prompt stopped by its hook at the first stored
 // point (a cancelled request), then a pass with a crossing's word left out: a step is refused, and a restore of that
-// point with no reset between prefills the rest to the uncached run's bytes. Ids against one card are the f32 judge's
+// point with no reset between prefills the rest to the uncached run's bytes; a prompt shorter than the window restored
+// over a longer one's rings: its rows, zeros before them. Ids against one card are the f32 judge's
 // (inkling2_decode_test ... tp). kv8: the int8 cache; int8: the int8 prompt pass on it. Two cards; skipped (77) with
 // one.
 #include <algorithm>
@@ -220,6 +221,35 @@ int main(int argc, char** argv) {
     CHECK_EQ(tp.prefill({prompt.data() + s.end, prompt.size() - s.end}, chunk), first);
     const auto label = "restored at " + std::to_string(s.end) + ", the rest prefilled";
     same(overlapped, state(tp), top, logits(tp), label.c_str(), false);
+  }
+  // A prompt shorter than the window, restored over the rings of a longer one: its rows and the zeros of the positions
+  // before 0, on each card.
+  {
+    constexpr uint32_t n = 600, before = D::window - 1 - n;
+    tp.reset();
+    const uint32_t id = tp.prefill({prompt.data(), n}, chunk);
+    std::vector<std::byte> stored_state(tp.state_bytes()), stored_kv(tp.kv_bytes(n));
+    tp.save_state(stored_state.data());
+    tp.save_kv(0, n, stored_kv.data());
+    const State cold = state(tp);
+    const uint32_t cold_next = tp.append(id);
+    tp.reset();
+    (void)tp.prefill(prompt, chunk);
+    tp.load_state(stored_state.data(), n);
+    tp.load_kv(0, n, stored_kv.data());
+    const State got = state(tp);
+    for (uint32_t c = 0; c < 2; ++c)
+      for (const size_t i : {size_t(2), size_t(3)}) {   // ring k, ring v: [visit][slot][row]
+        const size_t row = size_t(D::kv_n) / 2 * sizeof(uint16_t), ring = ink::kRing * row;
+        CHECK(got[c][i].size() % ring == 0);
+        for (size_t v = 0; v < got[c][i].size(); v += ring) {
+          CHECK(std::memcmp(&got[c][i][v], &cold[c][i][v], n * row) == 0);
+          const auto* zeros = &got[c][i][v + ring - before * row];
+          CHECK(std::all_of(zeros, zeros + before * row, [](std::byte b) { return b == std::byte{0}; }));
+        }
+      }
+    CHECK_EQ(tp.append(id), cold_next);
+    std::printf("restored at %u, under the window: its rows, zeros before them, the next id equal\n", n);
   }
   // a cut off the 64-grid: Inkling has no linear attention, so its prompt pass gives the same bytes wherever it is cut
   for (const size_t x : {prompt.size() / 64 * 64 - 13, prompt.size() / 64 * 64 - 77}) {

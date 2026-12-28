@@ -431,7 +431,10 @@ Qwen4ExpDesc qwen4exp_desc(const common::json::Value& config, const Q4Forms& for
     // The name in messages and in the shape set: the family's one published model (Qwen4-27B, Qwen4-35B-A3B), or
     // Flash-Next's at its widths (qwen4_exp at other widths: the family's type, below).
     if (d.model_type == "qwen4") d.name = "qwen4-27b";
-    if (d.model_type == "qwen4_moe") d.name = "qwen4-35b-a3b";
+    if (d.model_type == "qwen4_moe") {
+      d.name = "qwen4-35b-a3b";
+      d.gdn_intra_i8 = true;
+    }
   }
   // Every width from the config (Flash-Next's descriptor supplies the keys a config may leave out and the
   // engine's choices: the split-K cells, the PLE dilation = ngram).

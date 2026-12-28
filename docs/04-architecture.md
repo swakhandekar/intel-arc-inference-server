@@ -87,7 +87,8 @@ multiplied on the matrix engine; `--prefill-backend l0-int8` multiplies in int8 
 - **Tensor parallel** (`tp`): each layer is split over two cards, with half the attention heads and half the MLP, or half
   of every expert, on each. After each split layer the cards add their halves by writing into each other's memory over
   PCIe, without the host. Every transfer carries a sequence stamp and every wait has a time limit, so a late or stale half
-  fails the step with an error instead of giving a wrong result.
+  fails the step instead of giving a wrong result. The requests in that step are then computed again once, from the
+  prefix cache or their prompt, and go on after the ids they have already sent.
 - **Replica**: a full copy of the model on each card with its own KV cache and worker thread. A request goes to the card
   that holds its prefix, otherwise to the one with the most room. A failure on one card fails only that card's requests.
 - **Replica of pairs** (`replica-tp`): two tensor-parallel pairs on four cards.
@@ -106,17 +107,24 @@ its own recurrent state, control block and drafter state. Any request may grow t
 - **Idle conversations** keep their pages until a new request needs them. The one idle longest leaves the card first, and
   its next turn is restored from the prefix cache.
 - **A full pool.** A running request that needs a page takes it from an idle conversation first. With none idle, the
-  newest running request pauses: its state goes to the prefix cache and it resumes when pages free. Without the prefix
-  cache, or when it is the only request, it ends with `finish_reason` `length`.
-- **Shared starts.** Requests that begin with the same text share those pages, read-only.
+  newest running request pauses: its state and KV rows are copied to the prefix cache's host memory as they are, and put
+  back when pages free. Its next id goes through the decode step, so the pause does not change its answer. Without the
+  prefix cache, or when it is the only request, it ends with `finish_reason` `length`.
+- **Shared starts.** On Qwen3.8-27B, Inkling 2 Mini and Muse Glimmer 1.5, requests that begin with the same text share
+  those pages, read-only. On Qwen4-35B-A3B and Qwen3.8-Flash-Next each request has its own pages, filled from the prefix
+  cache.
 - **Scheduling.** Each tick runs at most one prompt call, then one decode step over every decoding request, so a long
-  prompt does not stop the others. Drafts share the step's rows, which go first to the requests whose drafts are most
+  prompt does not stop the others. With nothing decoding, waiting prompts share the call's rows and end together; beside
+  a decoding request, prompts that do not fit one call together are read in turn, the shortest first and at least half
+  of the rows for the oldest. Drafts share the step's rows, which go first to the requests whose drafts are most
   likely to be kept.
 
 Requests do not affect each other's output ([19-reproducibility.md](19-reproducibility.md)).
 
 On Qwen4-35B-A3B and Qwen3.8-Flash-Next the pool grows into the memory of the expert cache when requests need more
 context, and gives it back when they end. Experts that leave the card are served from host memory with the same results.
+On Muse Glimmer 1.5 with `--prefill-backend l0` it grows into the memory of the bf16 weight copies the prompt pass keeps;
+a weight without its copy is unpacked again for every chunk of a prompt, with the same results.
 
 ## Prefix cache
 
@@ -130,10 +138,19 @@ The prefix cache skips the part of a prompt the engine has already read.
 | disk | a copy of every entry of the RAM tier | `--prefix-cache-disk`, off by default |
 
 A request that continues a resident session goes on from it. Otherwise the engine restores the deepest snapshot whose
-token ids are a prefix of the prompt and reads only the rest. Entries are keyed by exact token ids, and those unused for
-longest leave first. Attention layers can be cut at any position; the recurrent state of the delta-net layers can not, so
-snapshots are kept at block ends, near the end of every prompt, at the end of every request and at the end of a system
+token ids are a prefix of the prompt and reads only the rest. Entries are keyed by exact token ids. Attention layers can
+be cut at any position; the recurrent state of the delta-net layers can not, so snapshots are taken at block ends, near
+the end of every prompt, at the end of every request and, on every model but Muse Glimmer 1.5, at the end of a system
 prompt and tools that a second chat brings, where the next chats with them start.
+
+A full RAM tier first drops the earlier snapshots of its chats, those unused for longest first: a chat goes on from its
+last ones. The last two of every chat stay, and so do a snapshot where two chats part and the one at the end of a shared
+system prompt. The snapshot just before the last prompt's end, where a turn that rewrites its last message starts, goes
+after all the other earlier ones. When no earlier snapshot is left, the entries unused for longest leave, KV blocks
+included.
+
+When the machine runs short of memory the RAM tier gives its memory back in pieces, the entries used longest ago first,
+and grows again later ([host memory](17-running-models.md#host-memory)).
 `usage.prompt_tokens_details.cached_tokens` reports how much of a prompt was restored. Under `replica` both cards share one store.
 
 The disk tier writes in the background and reads back through RAM. Each entry is one file with a header (format version,

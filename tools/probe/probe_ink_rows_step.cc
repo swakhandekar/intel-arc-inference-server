@@ -94,13 +94,13 @@ struct RowsProbeAccess {
     body();
     done.wait();
   }
-  static uint32_t groups(const Engine& e, uint32_t n) { return e.draft_group(n - 1) + 1; }
+  static uint32_t groups(const Engine& e, uint32_t n) { return n > e.draft_lists_.lists[0].span ? 2 : 1; }
   // Every pass (a group of requests) of the last batched draft, every launch timed.
   static void profile_draft(Engine& e, uint32_t n, Engine* peer = nullptr) {
     for (uint32_t g = 0; g < groups(e, n); ++g)
-      beside(peer, [g](Engine& c, l0::CmdList& list) { c.record_dflash_draft_seqs(list, g); }, [&] {
+      beside(peer, [g](Engine& c, l0::CmdList& list) { c.record_dflash_draft_seqs(list, g, c.group_of(g)); }, [&] {
         e.profile_list("batched draft profile, pass " + std::to_string(g),
-                       [&](l0::CmdList& list) { e.record_dflash_draft_seqs(list, g); });
+                       [&](l0::CmdList& list) { e.record_dflash_draft_seqs(list, g, e.group_of(g)); });
       });
   }
   // The previous row step's deferred commit alone (draft_rows runs it first).
@@ -108,14 +108,19 @@ struct RowsProbeAccess {
   // The batched draft's walk and the commit list's walk, every launch timed. The commit runs with every run's
   // accepted rows 0 (the histories' shift a no-op, nothing stored), so the pending step's real commit still follows.
   static void profile_draft_commit(Engine& e, uint32_t m) {
-    e.profile_list("batched draft profile", [&](l0::CmdList& list) { e.record_dflash_draft_seqs(list, 0); });
-    for (uint32_t r = 0; r < kStepRows; ++r) e.rows_host_[r].pad[0] = 0;
+    e.profile_list("batched draft profile", [&](l0::CmdList& list) { e.record_dflash_draft_seqs(list, 0, e.group_of(0)); });
+    auto* image = e.commit_image_->as<Engine::CommitImage>();
+    image->io = *e.rows_io_;
+    for (uint32_t r = 0; r < kStepRows; ++r) {
+      image->rows[r] = e.rows_host_[r];
+      image->rows[r].pad[0] = 0;
+    }
     if (e.draft_table_)
       for (uint32_t g = 0; g < kDraftGroups; ++g)
         for (uint32_t z = 0; z < kDraftSeqs; ++z)
           e.draft_table_[Engine::table_at(g, true) / sizeof(uint32_t) + kDraftSeqsRows + 8 * z + 1] = 0;
     e.profile_list("rows commit profile: " + std::to_string(m) + " rows",
-                   [&](l0::CmdList& list) { e.record_rows_commit(list, m); });
+                   [&](l0::CmdList& list) { e.record_rows_commit(list), e.record_rows_context(list, m, e.context_to().of); });
   }
 };
 }  // namespace runtime::inkling2

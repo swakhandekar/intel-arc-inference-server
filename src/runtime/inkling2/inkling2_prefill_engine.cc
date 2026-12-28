@@ -52,7 +52,7 @@ void Engine::report_profile(const std::string& what, double wall) {
   profile_pool_.reset();
 }
 
-uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
+uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap, bool head, uint32_t reach) {
   auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
   // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
   contract_assert(std::ranges::all_of(ids, [](uint32_t id) { return id < D::vocab; }));
@@ -76,7 +76,8 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   const auto start = std::chrono::steady_clock::now();
   const uint32_t base = committed_;
   written_ = std::max(written_, end);
-  prefill_end_ = end;
+  prefill_end_ = std::max(end, reach);
+  empty_rings(base, prefill_end_);
   // With the prefix cache's hook every chunk ends at a snapshot point or the prompt's end (runtime::prefill_chunk_rows,
   // the wide stride: a 4096-row chunk over 2048-position blocks), and the chunks up to a mid-prompt block end run
   // before the hook stores them.
@@ -84,7 +85,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   if (block_hook_) {
     for (uint32_t pos = base; pos < end;) {
       const uint32_t rows = prefill_chunk_rows(pos, end - pos, cap, true, kBlock, /*wide_stride=*/true,
-                                               /*tail=*/0, /*grid=*/!prefill_part_);
+                                               /*tail=*/0, /*grid=*/true);
       chunks.push_back({pos, rows, desc_.visits});
       pos += rows;
     }
@@ -113,7 +114,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     uint32_t hooked = 0;   // the snapshot point whose hook waits for the next chunk (0: none)
     for (const auto& chunk : chunks) {
       const uint32_t chunk_end = chunk.position + chunk.rows;
-      record_prefill_chunk(list, chunk, staging + (chunk.position - base), chunk_end == end);
+      record_prefill_chunk(list, chunk, staging + (chunk.position - base), head && chunk_end == end);
       if (hooked) {
         shadowed_->host_wait(UINT64_MAX);
         store(std::exchange(hooked, 0u), true);
@@ -139,19 +140,25 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
   while (kernels_.size() > first) kernels_.pop_back();
   committed_ = ctrl_->pos = end;
-  prefill_logits_ = true;
+  prefill_logits_ = head;
+  if (!head) return 0;
   if (block_hook_) block_hook_(end, end % kBlock == 0);   // the prompt's end: its first id chosen
   return ctrl_->out_token[0];
 }
 
 void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   auto bad = [](const std::string& what) { throw std::runtime_error("inkling2::Engine::prefill_runs: " + what); };
-  if (runs.empty() || runs.size() > slots()) bad(std::to_string(runs.size()) + " runs");
+  std::vector<CallRun> in;
+  for (const PrefillRunIn& r : runs) {
+    if (r.slot < slots()) select(r.slot);
+    in.push_back({r.slot, committed_, r.n, 0});
+  }
+  if (const std::string why = call_error(in, call_rules(slots(), prefill_rows_), max_len_); !why.empty()) bad(why);
   if (pass_heads_.size() != slots()) pass_heads_.assign(slots(), PassHead{});
   if (runs.size() == 1) {   // one request: prefill() of its ids (its head in the walk)
     const PrefillRunIn& r = runs[0];
     select(r.slot);
-    const uint32_t first = prefill({r.ids, r.n}, prefill_rows_);
+    const uint32_t first = prefill({r.ids, r.n}, prefill_rows_, r.last, r.reach);
     pass_heads_[r.slot] = r.last ? PassHead{committed_, UINT32_MAX, first, true} : PassHead{};
     return;
   }
@@ -163,14 +170,9 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   // every run checked before any takes pages, so a refused call holds none
   for (size_t k = 0; k < runs.size(); ++k) {
     const PrefillRunIn& r = runs[k];
-    if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
-    for (size_t j = 0; j < k; ++j)
-      if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
     select(r.slot);
-    if (pending_ != 0 || size_t(r.n) > max_len_ - committed_) bad("slot " + std::to_string(r.slot) + " has no room");
-    rows += r.n;
+    if (pending_ != 0) bad("request " + std::to_string(r.slot) + "'s last step is not committed");
   }
-  if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
   rows = 0;
   for (const PrefillRunIn& r : runs) {
     select(r.slot);
@@ -180,7 +182,8 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     const uint32_t end = committed_ + r.n;
     need_pages(end, "prefill");
     written_ = std::max(written_, end);
-    pass.push_back({rows, r.n, committed_, end, view_, media_.get()});
+    empty_rings(committed_, std::max(end, r.reach));
+    pass.push_back({rows, r.n, committed_, std::max(end, r.reach), view_, media_.get()});
     std::copy(r.ids, r.ids + r.n, staging + rows);
     rows += r.n;
   }
@@ -201,10 +204,11 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   while (kernels_.size() > first) kernels_.pop_back();
   for (size_t k = 0; k < runs.size(); ++k) {
     select(runs[k].slot);
-    committed_ = ctrl_->pos = pass[k].end;
+    const uint32_t end = pass[k].position + pass[k].rows;   // behind the rows read; PassRun::end can lie past them
+    committed_ = ctrl_->pos = end;
     prefill_logits_ = false;
     pass_heads_[runs[k].slot] =
-        runs[k].last ? PassHead{pass[k].end, pass[k].row0 + pass[k].rows - 1, 0, false} : PassHead{};
+        runs[k].last ? PassHead{end, pass[k].row0 + pass[k].rows - 1, 0, false} : PassHead{};
   }
 }
 
@@ -302,9 +306,13 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
   const size_t bytes_per_col = 2 * (size_t(w.K) * bf16 + size_t(rows) * f32);
   // a linear's whole N in one slab where the slab holds it (one unpack and one GEMM, not one a 1,024 columns) and,
   // with a tail, the tail's padded output holds a tile of its rows (256 x 1,024 fp32: past it a 3,924-row chunk's
-  // 84-row tail wrote past the buffer, DEVICE_LOST on a 12,116-id prompt under tp). On tp only on large chunks: its
-  // half-width linears lost with it at 256 / 1,000 ids (2.4-2.7 %) and won at 4,096 (1.5 %).
-  const bool whole_n = (!tp_.on() || large) && s.linear_slab->size() >= size_t(w.K) * w.N * bf16 &&
+  // 84-row tail wrote past the buffer, DEVICE_LOST on a 12,116-id prompt under tp). Between kWholeSmallRows and 1,024
+  // rows pf_gemm_small is slower over a whole N than over 1,024 columns a launch: a pass of 1,024 rows 30k deep takes
+  // 307 ms with the whole N and 281 without, of 256 rows 170 and 163, of 59 rows 131 and 135. On tp only on large
+  // chunks: its half-width linears lost with it at 256 / 1,000 ids (2.4-2.7 %) and won at 4,096 (1.5 %).
+  constexpr uint32_t kWholeSmallRows = 128;
+  const bool whole_n = (large || (!tp_.on() && rows <= kWholeSmallRows)) &&
+                       s.linear_slab->size() >= size_t(w.K) * w.N * bf16 &&
                        (!tail || size_t(tile) * w.N * f32 <= s.linear_tail_output->size());
   const uint32_t slab_width = int4 ? std::min<size_t>(kPrefillSlab, s.linear_slab->size() / bytes_per_col /
                                                                      kDraftInt4Slab * kDraftInt4Slab)
@@ -362,6 +370,14 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
     }
   }
   profile_stage_ = stage;
+}
+
+void Engine::empty_rings(uint32_t base, uint32_t to) {
+  const auto& d = buffers_.draft;
+  if (!buffers_.weights.draft || !dflash() || to <= kDraftRing || to - kDraftRing <= base) return;
+  auto list = l0::CmdList::immediate(ctx_);
+  for (const l0::Mem* m : {d.draft_ring_k.get(), d.draft_ring_v.get()})
+    list.fill(at(*m, view_.draft_ring), 0, m->size() / slots());
 }
 
 void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk& chunk, const PrefillBuffers& s,

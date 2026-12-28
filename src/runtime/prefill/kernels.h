@@ -60,7 +60,7 @@ class KernelCache {
   l0::Context& ctx_;
   std::string use_;
   std::map<std::string, std::string> second_;   // "<use>/<variant>" -> kernels::variant_for
-  std::map<std::string, std::unique_ptr<l0::Module>> modules_;
+  std::map<std::string, std::shared_ptr<l0::Module>> modules_;
   std::map<std::string, std::unique_ptr<l0::Kernel>> kernels_;
   std::unique_ptr<l0::Mem> silu_;
 };

@@ -20,12 +20,15 @@
 #include "runtime/batch_rows.h"
 #include "runtime/buffers.h"
 #include "runtime/capture.h"
+#include "runtime/kept_paths.h"
 #include "runtime/control.h"
+#include "runtime/held_draft.h"
 #include "runtime/kv_pool.h"
 #include "runtime/memory_plan.h"
 #include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill_backend.h"
 #include "runtime/prefill_chunks.h"
+#include "runtime/prompt_call.h"
 #include "runtime/prompt_media.h"
 #include "runtime/tap_drafter.h"
 #include "runtime/top_logits.h"
@@ -84,6 +87,7 @@ class Engine {
   Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len,
          bool debug_resid = false, KvCache kv = default_kv_cache(), TapDrafter* drafter = nullptr,
          std::vector<uint32_t> slot_lens = {}, uint32_t pool_pages = 0);
+  ~Engine();
 
   // Zeroes exactly the persistent group - control, gdn_state, conv_ring, kv_k,
   // kv_v. Scratch is deliberately NOT zeroed: no step may read scratch it has
@@ -124,13 +128,25 @@ class Engine {
   // slot at pos + n. At most kMaxPassRuns runs, each slot at most once, together at most the chunk cap; no block hook
   // (the scheduler cuts each run at its snapshot points and stores after the call). One run followed by its
   // prefill_head is prefill() of the same ids, bitwise.
+  // `reach` (0: the run's end): where the slot's state is read next, at or past the run's end - the caller has more of
+  // the prompt to read up to there, so the drafter's taps are the rows inside the window of `reach`.
+  // `snap` (0: none): a snapshot point inside the run, near its end - the state there is copied during the pass (the rows
+  // behind it need no call of their own), and save_state gives it between snap_view(true) and snap_view(false) on the
+  // slot.
   struct PrefillRunIn {
     uint32_t slot = 0;
     const uint32_t* ids = nullptr;
     uint32_t n = 0;
     bool last = false;
+    uint32_t reach = 0;
+    uint32_t snap = 0;
   };
   void prefill_runs(std::span<const PrefillRunIn> runs);
+  // What a call takes, of an engine of `slots` requests with passes of `rows` rows (runtime/prompt_call.h).
+  static constexpr CallRules call_rules(uint32_t slots, uint32_t rows) {
+    return {.slots = slots, .runs = kMaxPassRuns, .rows = rows, .snap_rows = kSnapAnywhere};
+  }
+  void snap_view(bool on);
   // The head of slot `slot`'s ending run of the last prefill_runs call: lm_head and the argmax from its head row
   // into the slot's Control (pos = the prompt's end, cur_token[0] the first id, as after prefill()), its logits row in
   // prefill_scratch()->logits. Selects the slot. The heads share the logits row: each is read before the next runs.
@@ -224,9 +240,13 @@ class Engine {
     pre(begin <= end && end <= (pool_ ? pages_held(cur_) * kKvPage : max_len()));
   // Between snap_beside(true) and snap_beside(false) save_state and save_kv return with their device-to-host copies
   // still running on the copy engine, beside whatever the engine is asked to run next; snap_beside_wait() waits for
-  // all of them. Until then the caller leaves the session they read (and the host memory) alone.
+  // all of them, snap_beside_done() asks whether they ended. Until then the caller leaves the session they read (and the
+  // host memory) alone - but for its next prompt call or step, which rewrites the state and no saved K/V row: those wait
+  // for the state's copies alone (snap_state_wait).
   void snap_beside(bool on) { snap_beside_ = on; }
   void snap_beside_wait() const;
+  void snap_state_wait() const;
+  bool snap_beside_done() const;
   void load_kv(uint32_t begin, uint32_t end, const void* host)
     pre(begin <= end && end <= max_len());
 
@@ -245,9 +265,6 @@ class Engine {
   // with pos == end_pos: the state holds exactly the chunks written.
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
-  // The next prefill() calls end at a snapshot point inside a prompt, not at a prompt's end: with a hook they cut their
-  // chunks at the hook's stride alone, not also near their end (runtime::prefill_grid_point).
-  void set_prefill_part(bool on) { prefill_part_ = on; }
 
   // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B),
   // held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
@@ -320,7 +337,7 @@ class Engine {
   // `pick` (sampled drafting): called on the host after draft list i with the
   // device idle and q_i in mtp_logits_device() row i; its return value replaces the
   // on-card argmax as d_{i+1} (the next draft's input, cur_token[1 + i], draft_ids()).
-  // `more` (the serial server's per-step K): called after draft list i with the device idle and the
+  // `more` (the server's per-step K): called after draft list i with the device idle and the
   // head's probability for draft i (its softmax at the drafted id, draft_prob.cl); false stops drafting there, so
   // draft_ids() may hold fewer than k. Needs draft_probs().
   void draft(uint32_t k, std::optional<std::function_ref<uint32_t(uint32_t i)>> pick = {},
@@ -383,6 +400,22 @@ class Engine {
   // The candidate rows of the last verify_rows' rows [r0, r0 + n) (rows_logits_device()), one read; false (nothing
   // read) where they do not fit the scratch - the caller reads each request's own.
   bool read_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t r0, uint32_t n);
+  // Whether the next verify_rows also reads its rows' candidates, in its own submission: read_rows_top_logits_into
+  // then finds them in host memory.
+  void rows_top(bool on) { rows_top_ = on; }
+  bool rows_top_read() const { return rows_top_read_; }   // whether the last verify_rows did, for every row
+  // The next round's draft behind the running verify (runtime/held_draft.h).
+  bool draft_behind(const std::vector<TapDrafter::DraftRun>& runs);
+  bool draft_shut() const { return held_.at == HeldDraft::At::Shut; }
+  void draft_go() { release_draft(false); }
+  void draft_drop() {
+    release_draft(true);
+    draft_end();
+  }
+  void draft_end() const;
+  void recommit(uint32_t j, uint32_t next_token) pre(next_token < model::Qwen35::kVocab);
+  // the drafts of a batched draft's runs from the sessions' readbacks into the slots' Controls
+  void take_drafts(const std::vector<TapDrafter::DraftRun>& runs) const;
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model::Qwen35::kVocab);
   // A draft tree in the 16-row tap list, where the drafter holds its saved states (TapDrafter::tree_scratch: DSpine,
@@ -492,7 +525,11 @@ class Engine {
   // n_active the table's padding. max_rows() is a step's ceiling: kMaxWideRows there, kMaxRows elsewhere; every run at
   // most kMaxRows rows (a sequence with pending rows verifies up to kMaxRows - 1 drafts in a row step).
   static constexpr uint32_t kMaxWideRows = DecodeScratchDims::kWideRowsM;   // 32
-  uint32_t max_rows() const { return rows_wide_[1] ? kMaxWideRows : kMaxRows; }
+  // One sequence's steps are its own verify lists' (up to kMaxRows rows, one row too) and, where they are built, the lists
+  // of draft trees at 8 and 16 rows.
+  uint32_t max_rows() const {
+    return rows_wide_[1] ? kMaxWideRows : slots() == 1 && rows_tree_[1] ? kTreeRows : kMaxRows;
+  }
   // the row lists' attention at the pool's one form's 8 key blocks a run (BatchRowsBind::attn_blocks, kPoolAttnBlocks:
   // the same blocks as every other list of the pool, so a row's bits do not depend on its list).
   static constexpr uint32_t kRowsAttnBlocks = kPoolAttnBlocks;
@@ -533,6 +570,9 @@ class Engine {
   // free pages do not cover them. A pool, and at most the per-request cap.
   bool take_pages(uint32_t upto)
     pre(pool_ != nullptr) { return take_pages_of(cur_, upto, kv_write_from(cur_)); }
+  // The selected request's pages past those of positions [0, upto) go back to the pool, zeroed as reset() does; its rows
+  // below stay (a prompt that goes back to `upto`, its state loaded there).
+  void keep_pages(uint32_t upto);
   // shared prefix pages: slot's next page becomes `from_slot`'s page `index` - its positions [index
   // kKvPage, (index + 1) kKvPage), read-only for both until one writes there (then that one gets a private copy, see
   // take_pages). The caller vouches that both hold the same KV there (the same ids, the page whole). False - nothing
@@ -541,9 +581,25 @@ class Engine {
   struct Run {
     uint32_t slot = 0;
     uint32_t k = 0;   // drafts in the slot's cur_token[1..k]
+    // k + 1 ids to verify in place of the slot's cur_token (the pending id first), and a draft tree's parents
+    // (runtime/draft_tree.h: row r follows row parent[r], parent[0] unused; empty: a chain). A tree has up to
+    // kTreeRows rows; its row r gives what a chain of the ids on its path gives there.
+    std::vector<uint32_t> ids{};
+    std::vector<uint8_t> parent{};
   };
+  static constexpr uint32_t kTreeRows = DecodeScratchDims::kWideM;   // 16
+  // Whether a step of `rows` rows may hold draft trees: beside a drafter, in a build with their kernels.
+  bool takes_trees(uint32_t rows) const {
+    return rows <= max_rows() && rows_tree_[rows <= kMaxRows ? 0 : rows <= kTreeRows ? 1 : 2] != nullptr;
+  }
+  // commit() of a run whose kept rows are the tree's `path` (path[0] = 0, path[d] the row at depth d): they are moved to
+  // a chain's places before anything reads them (src/runtime/row_moves.h), and every state is as after that chain.
+  void commit_path(std::span<const uint8_t> path, uint32_t next_token, bool defer_projection = false)
+    pre(!path.empty());
+  // A step of one chain beside a drafter runs that slot's own verify list (the same bits; its head choice greedy_head()'s),
+  // its pending id alone too.
   void verify_rows(const std::vector<Run>& runs)
-    pre(slots() >= 2)
+    pre(slots() >= 2 || drafter_)
     pre(runs.size() <= max_rows());
   // The MTP drafts of several slots at once (runtime::build_draft_rows: the head and lm_head read once a draft index
   // for all of them): runs[r] = (slot, k), 2 <= runs <= kMaxDraftRows, every k in 1..max_verify_k() of its slot and
@@ -555,9 +611,9 @@ class Engine {
   static constexpr uint32_t kMaxDraftRows = DecodeScratchDims::kM;
   void draft_rows(const std::vector<Run>& runs,
                   std::optional<std::function_ref<uint32_t(size_t r, uint32_t i, uint32_t argmax)>> pick = {});
-  const uint32_t* rows_ids() const            // [rows] the argmax of every row, run order
-    pre(slots() >= 2);
+  const uint32_t* rows_ids() const;            // [rows] the argmax of every row, run order
   const float* rows_logits_device() const;     // [rows][kVocab] fp32, device memory (verify_logits_device()'s)
+  void read_rows_logits_into(float* host, uint32_t r0, uint32_t n);   // its rows [r0, r0 + n)
   // The selected slot's Control (shared memory): the pending id cur_token[0], the drafts cur_token[1..k].
   Control* control() const { return control_; }
   // Tests and probes: slot q's device state - its GDN states (state0, then gdn_slots() - 1 at spec), conv ring, hh
@@ -643,7 +699,6 @@ class Engine {
   size_t pf_resident_budget_ = 0, pf_resident_bytes_ = 0;
   bool pf_resident_made_ = false;
   BlockHook block_hook_;
-  bool prefill_part_ = false;   // set_prefill_part
   // the prompt walk's staging of a chunk's images: its rotary positions and the rows that replace image tokens' (made
   // by prepare_prefill)
   [[=gs::Outside("host memory: a chunk's rotary positions and image rows")]]
@@ -656,6 +711,9 @@ class Engine {
   std::unique_ptr<MtpBuffers> mtp_;
   std::string top_variant_;          // read_top_logits_into's binary ("": none built at the model's vocabulary)
   std::unique_ptr<TopLogits> top_;   // its kernels (made and warmed at load)
+  StepTopLogits step_top_;           // rows_top's lists over rows_logits_device()
+  bool rows_top_ = false;
+  bool rows_top_read_ = false;   // rows_top_read
   // the further sequence slots' state (null with one slot).
   std::unique_ptr<SlotBuffers> slot_bufs_;
   CapturedStep step_;   // slot 0's plain list (the other slots' are Seq::plain)
@@ -709,6 +767,9 @@ class Engine {
     // Where commit(j) takes row j's hidden: hh row 1 after verify(), the row list's saved row r0 after verify_rows.
     const uint8_t* verify_hidden = nullptr;
     uint32_t kv_end = 0;   // written bound for this sequence (note_kv), what reset() zeroes
+    // PrefillRunIn::snap of its last pass: the state there, as save_state lays it out (host memory, lazy)
+    std::unique_ptr<l0::Mem> snap_sh;
+    bool snapped = false, snap_view = false;
   };
   std::vector<Seq> seqs_;
   uint32_t cur_ = 0;
@@ -722,9 +783,21 @@ class Engine {
   std::vector<CapturedStep> rows_steps_;
   std::unique_ptr<CapturedStep> rows_wide_[2];   // the 16- and 32-row lists, where built
   void build_rows_wide();
+  // the row lists at 8, 16 and 32 rows for draft trees, where built (takes_trees), and the kept paths
+  std::unique_ptr<CapturedStep> rows_tree_[3];
+  mutable std::unique_ptr<KeptPaths> kept_;
+  void build_rows_tree();
+  void flush_moves() const;
   uint32_t rows_wide_from_ = 0;
   uint32_t rows_w_ = 0;                          // the last row step's list width (its ids' Control fields)
   bool rows_defer_ = false;                      // the last row step left its delta-net rows pending
+  const uint32_t* own_ids_ = nullptr;            // the last row step was one slot's own list: its ids
+  bool takes_own_list(const Run& r) const;
+  void verify_own(const Run& r);
+  // the selected slot's verify list of k + 1 rows, what it reads from the host written
+  CapturedStep& arm_verify(uint32_t k, bool draft);
+  // a row step's list of M rows, their candidates (rows_top) and the draft behind it; `most`: the rows its runs may keep
+  void submit_rows(l0::CmdList& list, uint32_t M, std::vector<TapDrafter::RowsCommit> most);
   BatchRowsBind rows_bind_;
   std::vector<CapturedStep> draft_rows_steps_;   // MTP: the row draft lists at M = 2..min(slots, kMaxDraftRows)
   DraftRowsBind draft_bind_;
@@ -735,6 +808,9 @@ class Engine {
   uint32_t max_draft_of(const Seq& s) const;
   void drop_rows_commits();   // the selected slot's unprojected rows commits (reset / restore discard them)
   void zero_slot();
+  // The selected slot's pages behind its first `keep` given back, the rows it wrote on them zeroed; its table's entries too
+  void give_back(uint32_t keep);
+  void zero_rows(const std::vector<std::pair<uint32_t, uint32_t>>& rows);   // every KV layer's (the head's too)
   // one slot: a bound on the KV positions written since the last zero (all of them until the constructor's
   // reset). reset() zeroes positions [0, kv_end_) only - the rest is still zero, so the bytes match a whole fill. It is
   // raised before pos is lowered (load_state, reset) and by the host's own KV writes (prefill chunks, load_kv);
@@ -792,6 +868,16 @@ class Engine {
   // Snapshots materialize a deferred projection without changing the logical session.
   mutable l0::Queue queue_;
   mutable l0::Fence fence_;
+  // the draft behind a verify, its gate and its submission's fence
+  mutable HeldDraft held_;
+  bool held_trees_ = false;   // its step holds draft trees: their kept paths move first
+  bool held_own_ = false;     // its step is a slot's own list: the slot's own projection, of own_commit_
+  TapDrafter::RowsCommit own_commit_;
+  l0::CmdList& own_projection(const TapDrafter::RowsCommit& c) const;   // c.n 0: it stores nothing
+  mutable std::unique_ptr<l0::Gate> gate_;
+  mutable std::optional<l0::Fence> held_fence_;
+  void submit_behind();
+  void release_draft(bool empty) const;
   // Uploads, readbacks and snapshot copies only, never a token. `mutable`: the
   // save_* calls are const on the session and still append to it.
   mutable l0::CmdList imm_;
@@ -799,9 +885,14 @@ class Engine {
   // while such a hook runs, `snap_pending_` while copies may be in flight.
   mutable std::unique_ptr<l0::CmdList> snap_bcs_;
   // the snapshots' copies outside such a hook, on a copy-engine list of their own (lazy); snap_beside_: snap_beside
-  mutable std::unique_ptr<l0::CmdList> snap_end_;
+  // The K/V rows have a list of their own: no later call rewrites them, so a call waits for the state's alone.
+  mutable std::unique_ptr<l0::CmdList> snap_end_, snap_rows_;
   l0::CmdList& snap_end() const;
+  l0::CmdList& snap_rows() const;
   bool snap_beside_ = false;
+  // copies of a slot's snap_sh may still run (on snap_rows' list: no step rewrites it, only the next pass with a point)
+  mutable bool image_saving_ = false;
+  uint8_t* snap_image();   // the selected slot's snap_sh, free to be written
   bool snap_async_ = false;
   mutable bool snap_pending_ = false;
   Control* control_;               // shared memory: the selected slot's (slot 0's is buffers_.control)

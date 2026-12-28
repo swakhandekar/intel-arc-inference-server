@@ -196,10 +196,9 @@ struct Flags {
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
   std::string kv_cache;   // empty: runtime::default_kv_cache()
   [[=Help("",
-          "--prefill-length / --prefill: bf16, or int8 - every prompt linear, the context (it\n"
-          "turns on --kv-cache int8) and the attention scores: 40-47 % faster prompts than bf16\n"
-          "on Qwen3.8-27B; the most likely next token differs at 3 of 585 positions, 0 of 12\n"
-          "long exact-copy tool calls changed.",
+          "--prefill-length / --prefill: bf16, or int8, which is faster and less exact: 62 to\n"
+          "76 % faster prompts on Qwen3.8-27B, 3 to 34 % on the mixture-of-experts models. On\n"
+          "Qwen3.8-27B and Inkling 2 Mini it turns on --kv-cache int8.",
           "l0")]]
   Arg<runtime::PrefillBackend> prefill_backend;
 };
@@ -923,8 +922,8 @@ int run_inkling(const std::string& path, const Flags& f) {
   if (!length.is_auto && (ids.empty() || ids.size() + needed > length.value))
     throw std::runtime_error("Set --max-len to fit the prompt and generated tokens");
 
-  const cli::Hardware hw = cli::hardware_gate();
-  l0::Context ctx(0);
+  const cli::Hardware hw = cli::hardware_gate(f.parallel);
+  l0::Context ctx(cli::active_pair[0]);
   const auto& desc = checkpoint.desc();
   const auto& weights = checkpoint.layout();
   const size_t card = ctx.memory_bytes();
@@ -934,12 +933,12 @@ int run_inkling(const std::string& path, const Flags& f) {
            runtime::inkling2::sizes(desc, weights, length.value, draft, planned_chunk, kv8, int8_pass).memory().total() <=
                card - reserve;
   };
-  // --parallel auto: one card when the asked context fits it, else tp.
-  const bool tp = f.parallel == cli::Parallel::Tp ||
-                  (f.parallel == cli::Parallel::Auto && !length.is_auto && !one_card_fits() && hw.cards >= 2);
+  const bool tp = cli::resolve_parallel(f.parallel, cli::kParallelInkling, hw.cards, 1, hw.no_peer,
+                                        f.dump_taps.empty() ? "" : "--dump-taps reads one card's rows") ==
+                  cli::Parallel::Tp;
   if (tp) cli::require_two_devices_for_tp(hw.cards);
   std::optional<l0::Context> ctx1;
-  if (tp) ctx1.emplace(ctx, 1);
+  if (tp) ctx1.emplace(ctx, cli::active_pair[1]);
   const size_t cards = tp ? std::min(card, ctx1->memory_bytes()) : card;
   if (length.is_auto)
     length.value = tp ? runtime::inkling2::tp_max_len_that_fits(desc, weights, cards, reserve, draft, planned_chunk,
@@ -1240,21 +1239,12 @@ int run_muse(const std::string& path, const Flags& f) {
     throw std::runtime_error("Set --max-len to fit the prompt and generated tokens (need " + std::to_string(need_len) +
                              ")");
 
-  const cli::Hardware hw = cli::hardware_gate();
+  const cli::Hardware hw = cli::hardware_gate(f.parallel);
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const bool draft = !dflash_dir.empty();
-  bool tp = f.parallel == cli::Parallel::Tp;
+  const bool tp = cli::resolve_parallel(f.parallel, cli::kParallelMuse, hw.cards, 1, hw.no_peer) == cli::Parallel::Tp;
   if (tp) cli::require_two_devices_for_tp(hw.cards);
   l0::Context d0(cli::active_pair[0]);
-  if (f.parallel == cli::Parallel::Auto && !length.is_auto && hw.cards >= 2) {
-    const size_t df1 = draft ? runtime::muse::muse_dflash_bytes(desc, 1, 1) : 0;
-    try {
-      (void)runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, false, length.value, pf_w4a8, 0, df1, 1, 1);
-    } catch (const std::runtime_error&) {
-      tp = true;
-      std::print(stderr, "parallel: auto -> tp (the context does not fit one card)\n");
-    }
-  }
 
   auto run_engine = [&](auto& engine, bool is_tp) -> int {
     const uint32_t chunk = asked_chunk ? asked_chunk : (is_tp ? 0u : runtime::muse::kPrefillChunk);
@@ -1270,76 +1260,40 @@ int run_muse(const std::string& path, const Flags& f) {
                  dt_s, double(engine.drafter()->device_bytes()) / 1e9, is_tp ? "each card" : "card 0", spec_max);
     }
 
+    std::optional<server::RoundPlanner> planner;   // one for the run, as a server's: what its steps take, it keeps
     auto generate_spec = [&](uint32_t first, uint32_t total, double& gen_s, uint64_t& rounds, uint64_t& proposed,
                              uint64_t& accepted) {
       std::vector<uint32_t> out;
       out.reserve(total);
-      out.push_back(first);
       if (total <= 1) {
+        out.push_back(first);
         gen_s = 0.0;
         return out;
       }
-      server::AdaptiveKOptions opts;
-      opts.max_k = spec_max;
-      opts.cost = is_tp ? server::MtpCost::muse_dflash_tp() : server::MtpCost::muse_dflash();
-      opts.by_depth = server::MtpCost::muse_dflash_by_depth(is_tp);
-      opts.probe_max = 128;
-      opts.probe_backoff = true;
-      server::AdaptiveK policy(opts);
+      cli::muse::MuseEngineAdapterT<std::decay_t<decltype(engine)>> adapter(engine, desc.vocab, spec_max);
       bool stop_on = true;
       if (const char* v = std::getenv("B70_CONFIDENCE_CUT")) {
         const std::string s = v;
         if (s != "on" && s != "off") throw std::runtime_error("B70_CONFIDENCE_CUT=" + s + ": on or off");
         stop_on = (s == "on");
       }
-      server::DraftCalib calib(server::kMuseDflash2CalibSeed, 30.0);
-      uint32_t cur = first;
-      const auto t0 = std::chrono::steady_clock::now();
-      while (out.size() < total) {
-        const uint32_t pos = engine.position();
-        const uint32_t remain = total - uint32_t(out.size());
-        const uint32_t room = engine.max_len() > pos + 1 ? engine.max_len() - pos - 1 : 0;
-        const uint32_t k_pol = policy.next(pos);
-        const uint32_t k_ask = (stop_on && k_pol > 0) ? spec_max : k_pol;
-        uint32_t k = std::min({k_ask, spec_max, room, remain - 1});
-        if (k == 0) {
-          cur = engine.step(cur, pos);
-          out.push_back(cur);
-          policy.observe(0, 0);
-          ++rounds;
-          continue;
-        }
-        const auto& d_out = engine.propose(cur, k, 0.f, 0);
-        float p[15];
-        if (stop_on) {
-          for (uint32_t j = 0; j < k; ++j)
-            p[j] = float(server::dflash_q(d_out.cand_row(j), d_out.scores_row(j),
-                                          runtime::dflash::DFlashDraftOut::kTopK, 1.f)
-                             .prob(d_out.id(j)));
-          k = server::dflash_stop(calib, server::cost_at_depth(opts.by_depth, pos), p, k);
-        }
-        uint32_t drafts[16];
-        std::vector<uint32_t> rows;
-        rows.reserve(size_t(k) + 1);
-        rows.push_back(cur);
-        for (uint32_t j = 0; j < k; ++j) {
-          drafts[j] = d_out.id(j);
-          rows.push_back(drafts[j]);
-        }
-        const std::vector<uint32_t> pred = engine.verify_spec_greedy(rows);
-        const server::AcceptResult a = server::accept_greedy(pred.data(), drafts, k);
-        if (stop_on)
-          for (uint32_t j = 0; j < k && j <= a.accepted; ++j) calib.observe(j, p[j], j < a.accepted);
-        const uint32_t take = std::min<uint32_t>(a.accepted, remain - 1);
-        engine.commit_spec(take + 1);
-        for (uint32_t j = 0; j < take; ++j) out.push_back(drafts[j]);
-        cur = (take < a.accepted) ? drafts[take] : a.next_token;
-        if (out.size() < total) out.push_back(cur);
-        policy.observe(k, a.accepted);
-        ++rounds;
-        proposed += k;
-        accepted += a.accepted;
+      if (stop_on) {
+        if (!planner) planner.emplace(cli::muse::round_planner(engine));
+        adapter.set_planner(&*planner, /*deepest=*/false);
       }
+      const server::Sampling greedy;
+      const auto t0 = std::chrono::steady_clock::now();
+      adapter.prompt_read(first);
+      while (out.size() + 1 < total) {
+        const uint32_t k = std::min(spec_max, total - uint32_t(out.size()) - 2);
+        const std::vector<uint32_t> run = adapter.step_many(greedy, k);
+        out.insert(out.end(), run.begin(), run.end());
+        ++rounds;
+        proposed += adapter.drafted(k);
+        accepted += run.size() - 1;
+      }
+      out.push_back(*adapter.pending_id(greedy));
+      adapter.flush_commit();
       gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       return out;
     };
@@ -1423,26 +1377,29 @@ int run_muse(const std::string& path, const Flags& f) {
     l0::Context d1(d0, cli::active_pair[1]);
     const size_t capacity = std::min(d0.memory_bytes(), d1.memory_bytes());
     const size_t drafter_bytes = draft ? runtime::muse::muse_dflash_bytes(desc, 1, 2) : 0;
-    const uint32_t max_len = runtime::muse::served_max_len(desc, capacity, reserve, length.is_auto, length.value,
-                                                           pf_w4a8, 0, drafter_bytes, 1, 2);
-    if (need_len > max_len)
-      throw std::runtime_error("Muse Glimmer 1.5 TP planned max_len " + std::to_string(max_len) +
+    const runtime::PoolShape pool = runtime::muse::served_pool(desc, 1, capacity, reserve, length.is_auto, length.value,
+                                                               pf_w4a8, 0, drafter_bytes, 2);
+    if (need_len > pool.cap)
+      throw std::runtime_error("Muse Glimmer 1.5 TP planned max_len " + std::to_string(pool.cap) +
                                " is below needed length " + std::to_string(need_len));
-    runtime::muse::MuseTpEngine engine(d0, d1, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
+    runtime::muse::MuseTpEngine engine(d0, d1, snapshot_dir, pool.cap, /*taps=*/false, pf_w4a8,
+                                       /*deterministic=*/false, 1, pool.pages,
+                                       runtime::muse::pool_base(pool.pages, pf_w4a8));
     engine.set_weight_cache_budget(
-        runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, max_len, pf_w4a8, 0, drafter_bytes, 1, 2),
-        runtime::muse::weight_cache_budget(desc, d1.memory_bytes(), reserve, max_len, pf_w4a8, 0, drafter_bytes, 1, 2));
+        runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, pool, pf_w4a8, 0, drafter_bytes, 2),
+        runtime::muse::weight_cache_budget(desc, d1.memory_bytes(), reserve, pool, pf_w4a8, 0, drafter_bytes, 2));
     return run_engine(engine, /*is_tp=*/true);
   }
   const size_t drafter_bytes = draft ? runtime::muse::muse_dflash_bytes(desc, 1, 1) : 0;
-  const uint32_t max_len = runtime::muse::served_max_len(desc, d0.memory_bytes(), reserve, length.is_auto, length.value,
-                                                         pf_w4a8, 0, drafter_bytes, 1, 1);
-  if (need_len > max_len)
-    throw std::runtime_error("Muse Glimmer 1.5 planned max_len " + std::to_string(max_len) +
+  const runtime::PoolShape pool = runtime::muse::served_pool(desc, 1, d0.memory_bytes(), reserve, length.is_auto,
+                                                             length.value, pf_w4a8, 0, drafter_bytes);
+  if (need_len > pool.cap)
+    throw std::runtime_error("Muse Glimmer 1.5 planned max_len " + std::to_string(pool.cap) +
                              " is below needed length " + std::to_string(need_len));
-  runtime::muse::MuseEngine engine(d0, snapshot_dir, max_len, /*taps=*/false, pf_w4a8);
+  runtime::muse::MuseEngine engine(d0, snapshot_dir, pool.cap, /*taps=*/false, pf_w4a8, /*deterministic=*/false, 1,
+                                   pool.pages, runtime::muse::pool_base(pool.pages, pf_w4a8));
   engine.set_weight_cache_budget(
-      runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, max_len, pf_w4a8, 0, drafter_bytes, 1, 1));
+      runtime::muse::weight_cache_budget(desc, d0.memory_bytes(), reserve, pool, pf_w4a8, 0, drafter_bytes));
   return run_engine(engine, /*is_tp=*/false);
 }
 
@@ -1471,11 +1428,16 @@ int run(int argc, char** argv) {
       const uint32_t seqs = f.max_num_seqs.value;
       const bool draft = (f.spec.given ? f.spec.value : "off") != "off";
       const size_t df_b = draft ? runtime::muse::muse_dflash_bytes(desc, seqs, tp_world) : 0;
-      const uint32_t max_len =
-          runtime::muse::served_max_len(desc, cap, res, length.is_auto, length.value, pf_w4a8, 0, df_b, seqs, tp_world);
-      const runtime::muse::Sizes s = runtime::muse::sizes(desc, max_len, pf_w4a8, seqs, tp_world);
+      if (seqs == 0 || seqs > runtime::muse::max_seqs(tp_world))
+        throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) + ": Muse Glimmer 1.5 serves up to " +
+                                 std::to_string(runtime::muse::max_seqs(tp_world)) + " requests at once here");
+      const runtime::PoolShape pool =
+          runtime::muse::served_pool(desc, seqs, cap, res, length.is_auto, length.value, pf_w4a8, 0, df_b, tp_world);
+      const runtime::muse::Sizes s = runtime::muse::sizes(desc, pool, pf_w4a8, tp_world);
       std::println("Muse Glimmer 1.5 plan (TP={}, {}, seqs={}, max_len={}):", tp_world, pf_w4a8 ? "l0-int8" : "l0", seqs,
-                   max_len);
+                   pool.cap);
+      std::println("  kv pool: {:d} pages of {:d}, {:d} tokens for all requests together", pool.pages, runtime::kKvPage,
+                   pool.positions());
       std::println("  weights {:.2f} GB, kv {:.2f} GB, decode {:.2f} GB, prefill {:.2f} GB, drafter {:.2f} GB -> total {:.2f} GB/card",
                    double(s.weights) / 1e9, double(s.kv) / 1e9, double(s.decode) / 1e9, double(s.prefill) / 1e9,
                    double(df_b) / 1e9, double(s.total() + df_b) / 1e9);
@@ -1733,18 +1695,11 @@ int run(int argc, char** argv) {
     ids = cli::bench_ids(depth, kBenchPrompt, Qwen35::kVocab);
   }
 
-  const cli::Hardware hw = cli::hardware_gate();
-  // --parallel auto: one card when the model and the asked context fit it, else
-  // tensor parallel (cli::fits_one_card, from the checkpoint's descriptor before the load).
-  if (pipe.mode == cli::Parallel::Auto &&
-      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve, 0)) {
-    std::print(stderr, "parallel: auto -> tp (the model and the context do not fit one card)\n");
-    if (hw.cards < 2)
-      throw std::runtime_error("--parallel auto: this model at this --max-len does not fit one card and Level Zero "
-                               "shows one - a shorter --max-len, or both cards visible (ZE_AFFINITY_MASK=0,1)");
-    pipe.mode = cli::Parallel::Tp;
-    cli::check_tp(pipe, {dflash.on, profile});
-  }
+  const cli::Hardware hw = cli::hardware_gate(f.parallel);
+  if (pipe.tp()) cli::require_not_four_for_tp(hw.cards);   // as given: auto picks its own pair
+  pipe.mode = cli::resolve_parallel(pipe.mode, cli::kParallelQwen38, hw.cards, 1, hw.no_peer,
+                                    dflash.on ? "b70-decode runs the DFlash drafter on one card; b70-serve on two as well"
+                                    : profile ? "--profile instruments one device's list" : "");
   // tensor parallel, its own flow (cli/tp_decode.h).
   if (pipe.tp()) {
     cli::TpDecodeArgs ta;
@@ -1832,7 +1787,7 @@ int run(int argc, char** argv) {
     eng.set_prefill_chunk_cap(settled.chunk_cap);   // the cap the plan counted
     eng.set_prefill_resident_budget(spare);
     std::print(stderr, "prefill backend: {}\n", runtime::prefill_backend_name(eng.prefill_backend()));
-    cli::notice_int8_prefill(eng.prefill_backend(), *eng.model().desc);
+    cli::notice_int8_prefill(eng.prefill_backend(), "Qwen3.8-27B");
     eng.prepare_prefill();
     std::print(stderr, "prefill: resident {} slabs {:.3f} GB (the memory the plan leaves free)\n",
                eng.prefill_backend() == runtime::PrefillBackend::L0Int8 ? "int8 linear" : "bf16 mixer",

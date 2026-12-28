@@ -3,9 +3,8 @@
 // (tests/cli/pipeline_args_test.cc runs them on any host):
 //
 //   --parallel auto|1|tp|replica|replica-tp
-//                               auto (default): the faster choice by fit - one card when the model
-//                               and the asked context fit it, else tensor parallel on two cards
-//                               (each model family's rule); 1: one card.
+//                               auto (default): tensor parallel on two usable cards where the model
+//                               runs on two, else one card (cli/parallel_auto.h); 1: one card.
 //                               tp: tensor parallel, every layer's linears
 //                               split over GPUs 0 and 1 (half the heads, half the MLP, half the
 //                               head's vocabulary a card), the two halves added after each layer
@@ -16,7 +15,7 @@
 //                               requests served at once (each bitwise what it is alone on its card);
 //                               b70-decode refuses it by name, one visible card is refused.
 //                               replica-tp (b70-serve, four cards): two tp pairs behind one router.
-//   --max-num-seqs N            b70-serve: requests at once (check_max_num_seqs / resolve_max_num_seqs below).
+//   --max-num-seqs N            b70-serve: requests at once (check_max_num_seqs below).
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -150,8 +149,7 @@ inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) 
   if (a.tp()) {
     if (n > kTpSlots)
       throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel tp runs at most " +
-                               std::to_string(kTpSlots) + " requests at once; --parallel replica (a model copy on each card) runs up to " +
-                               std::to_string(2 * kSlotsPerCard));
+                               std::to_string(kTpSlots) + " requests at once");
     return;
   }
   const uint32_t limit = a.replica() ? 2 * kSlotsPerCard : kSlotsPerCard;
@@ -160,8 +158,8 @@ inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) 
                              (a.replica() ? std::string("two cards run") : std::string("one card runs")) + " at most " +
                              std::to_string(limit) + " requests at once (" + std::to_string(kSlotsPerCard) +
                              " slots a card)" +
-                             (!a.replica() && cards >= 2 ? "; --parallel replica runs up to " +
-                                                               std::to_string(2 * kSlotsPerCard) + " on two"
+                             (!a.replica() && cards >= 2 ? "; --parallel tp runs up to " + std::to_string(kTpSlots) +
+                                                               " on two, replica " + std::to_string(2 * kSlotsPerCard)
                                                          : std::string()));
 }
 // Before the device: --parallel tp takes 1 to kTpSlots; replica runs a request on each card,
@@ -183,14 +181,4 @@ inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given
   if (a.tp()) check_slot_limit(a, n, 2);
   return n;
 }
-// After the hardware gate (`cards` visible): --parallel auto with N > 1 is tp on two cards, two tp pairs on four, one
-// card's slots on one; then the limit - kSlotsPerCard a card, kTpSlots a pair.
-inline void resolve_max_num_seqs(PipelineArgs& a, uint32_t n, uint32_t cards) {
-  if (n <= 1) return;
-  if (a.mode == Parallel::Auto) {
-    a.mode = cards == 4 ? Parallel::ReplicaTp : cards >= 2 ? Parallel::Tp : Parallel::One;
-  }
-  check_slot_limit(a, n, cards);
-}
-
 }  // namespace cli

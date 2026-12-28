@@ -43,6 +43,7 @@
 #include "server/anthropic.h"
 #include "server/chat_muse.h"
 #include "server/chat_qwen4.h"
+#include "server/engine_slots.h"
 #include "server/grammar.h"
 #include "server/json_exact.h"
 #include "server/mock.h"
@@ -775,7 +776,7 @@ struct NoTemplate : server::TemplateIface {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& thinking_dir) : server({tok, tmpl, engine}, options(thinking_dir)) { CHECK(server.start()); }
+  explicit Fixture(const std::string& thinking_dir) : server({tok, tmpl, engine}, options(thinking_dir), &slots) { CHECK(server.start()); }
   ~Fixture() { server.stop(); }
   static server::Options options(const std::string& thinking_dir) {
     server::Options o;
@@ -791,6 +792,7 @@ struct Fixture {
   MockTok tok;
   NoTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 
@@ -888,7 +890,7 @@ void case_two_thinking_blocks() {
 // optional string is null, a list for a string-or-list parameter is the list, a long integer keeps its digits.
 template <class Template>
 struct Served {
-  explicit Served(const server::ChatFormat& format) : server({tok, tmpl, engine}, options(format)) { CHECK(server.start()); }
+  explicit Served(const server::ChatFormat& format) : server({tok, tmpl, engine}, options(format), &slots) { CHECK(server.start()); }
   ~Served() { server.stop(); }
   static server::Options options(const server::ChatFormat& format) {
     server::Options o;
@@ -902,6 +904,7 @@ struct Served {
   MockTok tok;
   Template tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 

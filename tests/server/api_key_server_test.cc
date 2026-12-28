@@ -37,6 +37,7 @@
 
 #include "check.h"
 #include "server/api_key.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 #include "server/sha256.h"
@@ -58,7 +59,7 @@ struct Fixture {
     options.eos_ids = {248046};
     options.metrics = true;
     options.api_keys = key.empty() ? nullptr : server::ApiKeys::single(key);
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options);
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, &slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -66,6 +67,7 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Options options;
   std::unique_ptr<server::Server> server;
 };
@@ -375,7 +377,8 @@ void case_named_keys() {
   o.otlp_traces_endpoint = "http://127.0.0.1:" + std::to_string(collector.port);
   o.log_requests_dir = logs;
   o.api_keys = server::ApiKeys::load(file);
-  server::Server srv({tok, tmpl, engine}, o);
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
   CHECK(srv.start());
   const int port = srv.bound_port();
 

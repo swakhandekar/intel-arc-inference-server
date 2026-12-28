@@ -25,6 +25,7 @@
 #include "runtime/control.h"
 #include "runtime/memory_plan.h"
 #include "runtime/prefill_chunks.h"
+#include "runtime/tp_protocol.h"
 
 namespace runtime::muse {
 namespace {
@@ -44,6 +45,9 @@ LinearCfg linear_cfg(MuseLinearId id) {
   if (id == MuseLinearId::LmHead) return {4, true};
   return {4, false};
 }
+
+// What a tree list's kernels add to the name of the chain list's.
+constexpr const char* kTreeForm = "_TREE";
 
 constexpr uint32_t kArgmaxGroups = (202048 + 1023) / 1024;
 
@@ -81,12 +85,29 @@ l0::Kernel& MuseEngine::kernel(const std::string& bin, const char* entry) {
   if (it != kers_.end()) return it->second;
   auto& mod = mods_[bin];
   if (!mod)   // a card of two may take a binary of its own (kernels::variant_for)
-    mod = std::make_unique<l0::Module>(ctx_, kernels::path(is_tp() ? kernels::variant_for("tp", bin) : bin));
+    mod = ctx_.module(kernels::path(is_tp() ? kernels::variant_for("tp", bin) : bin));
   return kers_.emplace(key, mod->kernel(entry)).first->second;
 }
 
+namespace {
+// An engine's pages for `seqs` requests of up to `max_len` positions: `pages`, or what holds all of them whole.
+uint32_t checked_pages(uint32_t max_len, uint32_t seqs, uint32_t pages, uint32_t base, uint32_t world) {
+  if (seqs == 0 || seqs > max_seqs(world))
+    throw std::invalid_argument("muse: max_num_seqs must be in 1.." + std::to_string(max_seqs(world)));
+  if (max_len == 0) throw std::invalid_argument("muse: max_len must be positive");
+  const PoolShape whole = whole_pool(max_len, seqs);
+  if (pages != 0 && pages < kv_pages(max_len))
+    throw std::invalid_argument("muse: a pool of " + std::to_string(pages) + " pages holds no request of max_len " +
+                                std::to_string(max_len));
+  if (base != 0 && !pool_starts(pages, base))
+    throw std::invalid_argument("muse: a pool of " + std::to_string(pages) + " pages, " + std::to_string(base) +
+                                " from the start, is not whole segments of " + std::to_string(kPoolSeg));
+  return pages ? pages : whole.pages;
+}
+}  // namespace
+
 MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t max_len, bool taps, bool pf_w4a8,
-                       bool deterministic, uint32_t max_num_seqs)
+                       bool deterministic, uint32_t max_num_seqs, uint32_t pool_pages, uint32_t pool_base)
     : ctx_(ctx),
       q_(ctx),
       fence_(q_),
@@ -95,11 +116,11 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
       max_len_(max_len),
       seqs_(max_num_seqs),
       slots_(max_num_seqs),
+      pool_pages_(checked_pages(max_len, max_num_seqs, pool_pages, pool_base, 1)),
+      pool_(pool_base ? pool_base : pool_pages_, max_num_seqs, kv_pages(max_len)),
       pf_w4a8_(pf_w4a8),
       deterministic_(deterministic),
-      list_(l0::CmdList::regular(ctx)) {
-  if (seqs_ == 0 || seqs_ > kMaxSeqs)
-    throw std::invalid_argument("muse: max_num_seqs must be in 1.." + std::to_string(kMaxSeqs));
+      list_(l0::CmdList::regular_grouped(ctx)) {
   const auto load_t0 = std::chrono::steady_clock::now();
   const std::string dir = snapshot.ends_with("/") ? snapshot : snapshot + "/";
   if (std::filesystem::exists(dir + "qat_quantization_spec.json"))
@@ -283,12 +304,6 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
     if (d_.is_sliding(l)) {
       L.k = up(nullptr, size_t(seqs_) * kRing * d_.kv_n() * 2);
       L.v = up(nullptr, size_t(seqs_) * kRing * d_.kv_n() * 2);
-    } else {
-      // Packed 4-bit global K/V (320 B/pos): K, V u32 [seqs][max_len][kv_heads][16],
-      // kv_so u32 [seqs][max_len][kv_heads][8] (4 K + 4 V packed f16 {scale, offset}).
-      L.k = up(nullptr, size_t(seqs_) * max_len * d_.kv_heads * 16 * 4);
-      L.v = up(nullptr, size_t(seqs_) * max_len * d_.kv_heads * 16 * 4);
-      L.kv_so = up(nullptr, size_t(seqs_) * max_len * d_.kv_heads * 8 * 4);
     }
   }
   {
@@ -377,6 +392,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
     throw std::runtime_error("load_muse15: weight_bytes " + std::to_string(weight_bytes_) + " != expected " +
                              std::to_string(want_w));
 
+  init_pool();
+
   // scratch
   const Control c[2]{};   // a list of 32 rows takes one a half
   ctrl_ = up(c, sizeof(c));
@@ -404,13 +421,13 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
   if (taps) taps_ = up(nullptr, size_t(d_.layers + 1) * d_.hidden * 2);
   const auto rec0 = std::chrono::steady_clock::now();
   record(list_, nullptr);
+  load_top();
   const double rec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - rec0).count();
   const auto fin0 = std::chrono::steady_clock::now();
   dma.finish();
   const double fin_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fin0).count();
   for (uint32_t s = 0; s < seqs_; ++s) {
     select_slot(s);
-    cur().kv_dirty_pos = max_len_;
     reset();
   }
   select_slot(0);
@@ -431,7 +448,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const std::string& snapshot, uint32_t m
 // TP=2 per-card constructor: allocates weight, KV, decode scratch and TP mailbox buffers without opening the
 // checkpoint (MuseTpEngine streams both cards from one disk read, wires peer pointers, and calls finish_tp_init()).
 MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t max_len, bool taps, bool pf_w4a8,
-                       bool deterministic, uint32_t max_num_seqs, Tp tp)
+                       bool deterministic, uint32_t max_num_seqs, uint32_t pool_pages, uint32_t pool_base,
+                       Tp tp)
     : ctx_(ctx),
       q_(ctx),
       fence_(q_),
@@ -441,11 +459,11 @@ MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t ma
       max_len_(max_len),
       seqs_(max_num_seqs),
       slots_(max_num_seqs),
+      pool_pages_(checked_pages(max_len, max_num_seqs, pool_pages, pool_base, tp.world)),
+      pool_(pool_base ? pool_base : pool_pages_, max_num_seqs, kv_pages(max_len)),
       pf_w4a8_(pf_w4a8),
       deterministic_(deterministic),
-      list_(l0::CmdList::regular(ctx)) {
-  if (seqs_ == 0 || seqs_ > kMaxSeqs)
-    throw std::invalid_argument("muse: max_num_seqs must be in 1.." + std::to_string(kMaxSeqs));
+      list_(l0::CmdList::regular_grouped(ctx)) {
   if (tp_.world != 2u || tp_.rank >= tp_.world)
     throw std::invalid_argument("muse: TP constructor expects world == 2 and rank in {0, 1}");
   auto alloc_dev = [&](size_t bytes) {
@@ -478,10 +496,6 @@ MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t ma
     if (d_.is_sliding(l)) {
       L.k = up(nullptr, size_t(seqs_) * kRing * kv_n_loc() * 2);
       L.v = up(nullptr, size_t(seqs_) * kRing * kv_n_loc() * 2);
-    } else {
-      L.k = up(nullptr, size_t(seqs_) * max_len * kv_heads_loc() * 16 * 4);
-      L.v = up(nullptr, size_t(seqs_) * max_len * kv_heads_loc() * 16 * 4);
-      L.kv_so = up(nullptr, size_t(seqs_) * max_len * kv_heads_loc() * 8 * 4);
     }
   }
   {
@@ -502,6 +516,7 @@ MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t ma
   emb_offset_ = alloc_dev(size_t(d_.vocab) * (d_.hidden / 256) * 2);
   final_norm_ = alloc_dev(size_t(d_.hidden) * 4);
   rope_ = alloc_dev(size_t(max_len) * d_.head_dim * 4);
+  init_pool();
 
   const Control c[2]{};   // a list of 32 rows takes one a half
   ctrl_ = up(c, sizeof(c));
@@ -512,8 +527,8 @@ MuseEngine::MuseEngine(l0::Context& ctx, const model::Muse15Desc& d, uint32_t ma
   part_ = up(nullptr, part * 4);
   qv_ = up(nullptr, size_t(q_n_loc()) * 2);
   g_ = up(nullptr, size_t(q_n_loc()) * 2);
-  attn_acc_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * d_.head_dim * 4);
-  attn_ms_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * 8);
+  attn_acc_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * d_.head_dim * 4);
+  attn_ms_ = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * 8);
   attn_out_ = up(nullptr, size_t(q_n_loc()) * 2);
   logits_ = up(nullptr, size_t(vocab_loc()) * 4);
   argmax_part_ = up(nullptr, size_t(argmax_groups()) * 2 * 4);
@@ -546,17 +561,174 @@ void MuseEngine::reset_tp_crossings() {
   if (drafter_) drafter_->reset_tp_crossings();
 }
 
-void MuseEngine::finish_tp_init(void* peer_tp_landing, uint32_t spin_limit) {
+void MuseEngine::load_top() {
+  const std::string variant = is_tp() ? "muse_candidates_K64_TP" : "muse_candidates_K64";
+  if (!std::filesystem::exists(kernels::path(variant))) return;
+  top_ = std::make_unique<TopLogits>(ctx_, variant, vocab_loc());
+  top_->warm(imm_, logits_->ptr(), attn_acc_->ptr(), attn_acc_->size());
+}
+
+void MuseEngine::finish_tp_init(void* peer_tp_landing) {
   peer_tp_landing_ = peer_tp_landing;
-  spin_limit_ = spin_limit;
   record(list_, nullptr);
+  load_top();
   for (uint32_t s = 0; s < seqs_; ++s) {
     select_slot(s);
-    cur().kv_dirty_pos = max_len_;
     reset();
   }
   select_slot(0);
   reset_tp_crossings();
+}
+
+void MuseEngine::init_pool() {
+  const uint32_t base = pool_.pages_total();
+  const size_t rows = size_t(pool_pages_) * kKvPage * kv_heads_loc();
+  const auto range = [&](size_t bytes) {
+    if (base == pool_pages_) return up(nullptr, bytes);
+    vram_used_ += bytes;
+    return std::make_unique<l0::Mem>(ctx_, l0::MemKind::Reserved, bytes);
+  };
+  std::vector<KvSlice> slices;
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (d_.is_sliding(l)) continue;
+    Layer& L = layers_[l];
+    // K, V u32 [16] a KV head's row (8 codes a word), kv_so u32 [8] (4 K + 4 V packed f16 {scale, offset})
+    L.k = range(rows * 16 * 4);
+    L.v = range(rows * 16 * 4);
+    L.kv_so = range(rows * 8 * 4);
+    for (const GlobalTensor& t : global_kv(l)) slices.push_back({static_cast<uint8_t*>(t.base), kKvPage * t.row_bytes});
+  }
+  if (base != pool_pages_) {
+    vm_ = std::make_unique<l0::ZeVm>(ctx_);
+    elastic_ = std::make_unique<ElasticKv>(*vm_, slices, base, kPoolSeg, (pool_pages_ - base) / kPoolSeg);
+  }
+  for (const KvSlice& t : slices) imm_.fill(t.va, 0u, base * t.page_bytes);
+  page_table_ = up(nullptr, size_t(seqs_) * pool_.max_pages() * sizeof(uint32_t));
+  imm_.fill(page_table_->ptr(), 0u, page_table_->size());
+}
+
+bool MuseEngine::borrow_pages() {
+  if (!elastic_ || elastic_->borrowed() == elastic_->segments()) return false;
+  const uint32_t first = elastic_->pages(), j = elastic_->borrow();
+  for (Layer& ly : layers_)
+    for (Linear& w : ly.lin)
+      if (w.lent_w && w.lent_last >= j) w.bf16_ready = false;
+  for (const auto& [p, bytes] : elastic_->runs(first, elastic_->seg_pages())) imm_.fill(p, 0u, bytes);
+  pool_.grow(elastic_->seg_pages());
+  return true;
+}
+
+bool MuseEngine::give_back_pages() {
+  if (!elastic_ || elastic_->borrowed() == 0 || !pool_.shrink(elastic_->seg_pages())) return false;
+  elastic_->give_back();
+  return true;
+}
+
+void MuseEngine::place_weight_copies() {
+  // With the planner's bound (set_weight_cache_budget) the card keeps the reserve every model keeps; without one,
+  // 2.5 GiB for what is allocated later (a drafter, the verify scratch).
+  const size_t keep = weight_cache_budget_ != SIZE_MAX ? size_t(kDefaultReserveGb * 1e9) : size_t(2560) << 20;
+  const size_t total_mem = ctx_.memory_bytes();
+  const size_t budget =
+      std::min(total_mem > vram_used_ + keep ? total_mem - vram_used_ - keep : 0, weight_cache_budget_);
+  // the segments lie back to back in the range that lends them (ElasticKv: every object whole pages of one size)
+  uint8_t* lent = nullptr;
+  const size_t seg = elastic_ ? elastic_->segment_bytes() : 0;
+  for (uint32_t j = 0; elastic_ && j < elastic_->segments(); ++j) {
+    const auto runs = elastic_->segment_runs(j);
+    if (j == 0) lent = static_cast<uint8_t*>(runs[0].first);
+    if (runs.size() != 1 || runs[0].first != lent + j * seg)
+      throw std::logic_error("muse: the KV pool's segments are not one range");
+  }
+  const std::vector<WeightCopy> copies =
+      weight_copies(d_, budget, elastic_ ? elastic_->segments() * seg : 0, tp_.world);
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    for (size_t i = 0; i < std::size(layers_[l].lin); ++i) {
+      Linear& w = layers_[l].lin[i];
+      const WeightCopy& c = copies.at(l * std::size(layers_[l].lin) + i);
+      if (c.in == WeightCopy::In::Own) w.bf16_w = up(nullptr, c.bytes);
+      if (c.in != WeightCopy::In::Segments) continue;
+      w.lent_w = lent + c.at;
+      w.lent_last = uint32_t((c.at + c.bytes - 1) / seg);
+    }
+  }
+}
+
+std::array<MuseEngine::GlobalTensor, 3> MuseEngine::global_kv(uint32_t l) const {
+  const Layer& ly = layers_[l];
+  const size_t heads = kv_heads_loc();
+  return {{{ly.k->ptr(), heads * 16 * 4}, {ly.v->ptr(), heads * 16 * 4}, {ly.kv_so->ptr(), heads * 8 * 4}}};
+}
+
+template <class F>
+void MuseEngine::for_runs(uint32_t slot, uint32_t begin, uint32_t end, F&& f) const {
+  const std::vector<uint32_t>& held = pool_.pages_of(slot);
+  if (uint64_t(end) > uint64_t(held.size()) * kKvPage)
+    throw std::out_of_range("muse: positions up to " + std::to_string(end) + " of request " + std::to_string(slot) +
+                            ", which holds " + std::to_string(held.size()) + " pages");
+  for (uint32_t at = begin; at < end;) {
+    const size_t row = size_t(held[at / kKvPage]) * kKvPage + at % kKvPage;
+    uint32_t to = std::min(end, (at / kKvPage + 1) * kKvPage);
+    while (to < end && held[to / kKvPage] == held[to / kKvPage - 1] + 1) to = std::min(end, to + kKvPage);
+    f(at - begin, row, to - at);
+    at = to;
+  }
+}
+
+void MuseEngine::write_table(uint32_t slot, uint32_t index, uint32_t n) {
+  const std::vector<uint32_t>& held = pool_.pages_of(slot);
+  std::vector<uint32_t> e(n, 0u);   // past the pages held: 0, an entry no kernel reads
+  for (uint32_t i = 0; i < n && index + i < held.size(); ++i) e[i] = held[index + i];
+  imm_.copy(page_table_->as<uint32_t>() + size_t(slot) * pool_.max_pages() + index, e.data(), e.size() * sizeof(uint32_t));
+}
+
+bool MuseEngine::take_pages(uint32_t slot, uint32_t upto, uint32_t from) {
+  const uint32_t before = pages_held(slot), want = kv_pages(upto);
+  // all or nothing: the new pages, and a fresh one for each shared page the write reaches
+  if (want > pool_.max_pages()) return false;
+  uint32_t need = want > before ? want - before : 0;
+  for (uint32_t i = from / kKvPage; i < std::min(before, want); ++i) need += pool_.refs(pool_.pages_of(slot)[i]) > 1;
+  if (need > pool_.pages_free() || !pool_.take(slot, upto)) return false;
+  if (const uint32_t now = pages_held(slot); now != before) write_table(slot, before, now - before);
+  for (uint32_t i = from / kKvPage; i < std::min(before, want); ++i) {
+    uint32_t old = 0, fresh = 0;
+    if (!pool_.make_private(slot, i, &old, &fresh)) throw std::logic_error("muse: a page counted free is not");
+    if (old == fresh) continue;
+    const uint32_t keep = from > i * kKvPage ? std::min(from - i * kKvPage, kKvPage) : 0;
+    settle_moves();
+    for (uint32_t l = 0; keep != 0 && l < d_.layers; ++l) {
+      if (d_.is_sliding(l)) continue;
+      for (const GlobalTensor& t : global_kv(l)) {
+        auto* b = static_cast<uint8_t*>(t.base);
+        imm_.copy(b + size_t(fresh) * kKvPage * t.row_bytes, b + size_t(old) * kKvPage * t.row_bytes, keep * t.row_bytes);
+      }
+    }
+    write_table(slot, i, 1);
+  }
+  return true;
+}
+
+bool MuseEngine::share_page(uint32_t slot, uint32_t index, uint32_t from) {
+  if (from == slot || pages_held(slot) != index || pages_held(from) <= index) return false;
+  pool_.share(slot, index, from);
+  write_table(slot, index, 1);
+  return true;
+}
+
+void MuseEngine::need_pages(uint32_t slot, uint32_t upto, uint32_t from, const char* what) {
+  do {
+    if (take_pages(slot, upto, from)) return;
+  } while (seqs_ == 1 && borrow_pages());   // several requests: the scheduler decides who gets the next segment
+  throw std::runtime_error(std::string("muse: ") + what + ": the KV pool has no free page for request " +
+                           std::to_string(slot) + "'s positions up to " + std::to_string(upto) + " (" +
+                           std::to_string(pool_.pages_total()) + " pages, " + std::to_string(pool_.pages_free()) +
+                           " free) - nothing was written");
+}
+
+std::vector<uint32_t> MuseEngine::page_table() {
+  std::vector<uint32_t> t(page_table_->size() / sizeof(uint32_t));
+  imm_.copy(t.data(), page_table_->ptr(), page_table_->size());
+  return t;
 }
 
 namespace {
@@ -564,6 +736,24 @@ namespace {
 constexpr const char* kRows32Bins[] = {"muse_sm_fq4_KS3_M32", "muse_sm_fq4_KS4_M32"};
 constexpr const char* kRows32Pairs = "muse_sm_fq4_KS4_M32_C2";
 }  // namespace
+
+bool MuseEngine::takes_trees(uint32_t rows) const {
+  const uint32_t M = std::min(rows, kDflashM);
+  if (rows > max_rows()) return false;
+  const auto bins = [&](uint32_t m) {
+    const std::string ms = std::to_string(m), heads = is_tp() ? "Q16KV1" : "Q32KV2", tp = is_tp() ? "_TP" : "";
+    const std::string all[] = {"muse_prep_M" + ms + "_W2048_R8192" + tp, kernels::kv_paged("muse_prep_M" + ms + "_W0" + tp),
+                               "muse_attn_M" + ms + "_T34_" + heads + "_W2048_R8192",
+                               kernels::kv_paged("muse_attn_M" + ms + "_T" + std::to_string(kFullTgt) + "_" + heads + "_F")};
+    return std::ranges::all_of(all, [](const std::string& b) {
+      return std::filesystem::exists(kernels::path(b + kTreeForm));
+    });
+  };
+  // asked once, so two cards' engines take the same lists
+  static const bool move = RowMover::built();
+  static const bool eight = move && bins(8), sixteen = move && bins(16);
+  return M == 8 ? eight : M == 16 && sixteen;
+}
 
 uint32_t MuseEngine::max_rows() const {
   static const bool wide = std::ranges::all_of(kRows32Bins, [](const char* b) {
@@ -577,13 +767,14 @@ void MuseEngine::gemv(l0::CmdList& list, Linear& w, const void* x, Prof* prof, c
   // XMX DPAS muse_sm_fq4 (AHEAD=2 128-K pair loop, single-slice fp32 output) across M in {1, 2, 4, 8, 16, 32}.
   // Uses KS=3 on q|k|v|g (K=6656, N=8704) and TP down_proj (K=9984, N=6656: 78 pairs / 3 = 26 exact) and KS=4 on all
   // other shapes; MAX_M=8 (two 8r reads + ushort2 pack) for M<=8 and MAX_M=16 (single 16r read + ushort16 pack) for
-  // M>8 sum the exact same groups in the exact same order (bitwise Property R).
-  const bool ks3 = (w.K == 6656 && w.N == 8704) || (w.K == 9984 && w.N == 6656);
+  // M>8 sum the exact same groups in the exact same order (bitwise Property R). An engine with lists of 32 rows takes
+  // KS=4 on TP down_proj at every M: 77 us a launch of 32 rows against 104, 16 rows and fewer level.
+  const bool ks3 = (w.K == 6656 && w.N == 8704) || (w.K == 9984 && w.N == 6656 && max_rows() <= kDflashM);
   const char* bin = ks3 ? (M <= 8 ? "muse_sm_fq4_KS3_M8" : M <= 16 ? "muse_sm_fq4_KS3_M16" : kRows32Bins[0])
                         : (M <= 8 ? "muse_sm_fq4_M8" : M <= 16 ? "muse_sm_fq4" : kRows32Bins[1]);
   // At 32 rows a form of two 16-column tiles a sub-group, where the build holds it: the wide shapes have tiles enough.
   static const bool pairs = std::filesystem::exists(kernels::path(kRows32Pairs));
-  const bool paired = pairs && M > 16 && !ks3 && (!is_tp() || w.K == 2048);
+  const bool paired = pairs && M > 16 && !ks3 && (!is_tp() || w.N == 6656);   // two cards: o_proj and down
   if (paired) bin = kRows32Pairs;
   l0::Kernel& k = kernel(bin, "muse_sm_fq4");
   k.group_size(ks3 ? 48u : 64u);
@@ -610,7 +801,8 @@ void MuseEngine::record(l0::CmdList& L, Prof* prof) {
 
 // A list of 32 rows: the linears take all of them, every other launch 16 at a time, each half with its own Control and
 // its own mailbox (record_rows' `each`). A half's attention partials are read before the other half writes them.
-void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, Prof* prof, bool shared) {
+// A tree list (`tree`): the kernels that place or read a row's keys by its path take each row's TreeRow, last.
+void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, Prof* prof, bool shared, bool tree) {
   const uint32_t M = std::min(rows, kDflashM), halves = rows / M;
   const auto half_of = [&](uint32_t h) {
     RowBufs b = all;
@@ -628,7 +820,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
     return b;
   };
   // `launches` for each half: its buffers, its Control and its number. `part` holds the rows of a linear of part_n
-  // outputs, `xq` those of one of xq_k inputs.
+  // outputs, `xq` those of one of xq_k inputs. beside: a half's launch waits for none of the other's.
   const auto each = [&](uint32_t part_n, uint32_t xq_k, auto&& launches) {
     for (uint32_t h = 0; h < halves; ++h) {
       RowBufs b = half_of(h);
@@ -637,17 +829,22 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
       launches(b, static_cast<char*>(ctrl_->ptr()) + size_t(h) * sizeof(Control), h);
     }
   };
+  const auto beside = [&](uint32_t part_n, uint32_t xq_k, auto&& launches) {
+    L.group([&] { each(part_n, xq_k, launches); });
+  };
   auto launch = [&](l0::Kernel& k, const char* fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
   const std::string ms = std::to_string(M);
   const std::string tp_sfx = is_tp() ? "_TP" : "";
   const std::string prep_s = "muse_prep_M" + ms + "_W2048_R8192" + tp_sfx;
-  const std::string prep_g = "muse_prep_M" + ms + "_W0" + tp_sfx;
+  const std::string prep_g = kernels::kv_paged("muse_prep_M" + ms + "_W0" + tp_sfx);
   const std::string qkv_tag = is_tp() ? "Q16KV1" : "Q32KV2";
-  const uint32_t ftgt = full_tgt();
   const std::string attn_s = "muse_attn_M" + ms + "_T34_" + qkv_tag + "_W2048_R8192";
-  const std::string attn_g = "muse_attn_M" + ms + "_T" + std::to_string(ftgt) + "_" + qkv_tag + "_F";
+  const std::string attn_g =
+      kernels::kv_paged("muse_attn_M" + ms + "_T" + std::to_string(kFullTgt) + "_" + qkv_tag + "_F");
+  const std::string form = tree ? kTreeForm : "";
+  const auto table = [&](uint32_t h) { return static_cast<char*>(tree_table_->ptr()) + size_t(h) * M * sizeof(TreeRow); };
   const size_t H = d_.hidden;
   auto norm_at = [&](uint32_t l, int j) { return static_cast<char*>(layers_[l].norms->ptr()) + size_t(j) * H * 4; };
   auto tap = [&](uint32_t i) {
@@ -657,17 +854,41 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
   // 3-phase multi-WG post-add + norm (26 WGs of 256 across all 26 Xe-cores for cold norm weights): 0.41-0.92 ms
   // across M=1..16 vs 1.75 ms for single-WG on 1 Xe-core. Under TP=2, phase 1 fuses the P2P mailbox all-reduce.
   const uint32_t pg = d_.hidden / 256;
+  // The three phases as one launch, a work-group a row, where the build holds it: the same words.
+  const std::string row_bin = "muse_post_row_M" + ms + tp_sfx;
+  const bool post_row = std::filesystem::exists(kernels::path(row_bin));
   const auto post_add_half = [&](const RowBufs& b, uint32_t half, uint32_t ns, const void* post_w, const void* next_w) {
+    void* const peer_mail = static_cast<char*>(peer_tp_landing_) + half * tp_mail_bytes(d_.hidden);
+    if (post_row) {
+      l0::Kernel& k = kernel(row_bin, is_tp() ? "muse_post_row_tp" : "muse_post_row");
+      k.group_size(832);
+      uint32_t a = 0;
+      k.arg_ptr(a++, b.part);
+      if (is_tp()) {
+        k.arg_ptr(a++, peer_mail);
+        k.arg_ptr(a++, static_cast<char*>(tp_landing_->ptr()) + half * tp_mail_bytes(d_.hidden));
+        k.arg_ptr(a++, static_cast<char*>(tp_ctr_->ptr()) + half * tp_ctr_bytes(d_.hidden));
+        k.arg_ptr(a++, tp_state_->ptr());
+        k.arg(a++, tp::spin_rounds(tp::Wait::Word));
+        k.arg(a++, tp_.rank);
+      }
+      k.arg_ptr(a++, post_w);
+      k.arg_ptr(a++, b.h);
+      k.arg_ptr(a++, next_w);
+      k.arg_ptr(a++, b.xq);
+      launch(k, is_tp() ? "tp all-reduce + post_a" : "post-add + norm", 1, M);
+      return;
+    }
     if (is_tp()) {
       l0::Kernel& ka = kernel(prep_s, "muse_post_a_tp");
       ka.group_size(128);
       ka.arg_ptr(0, b.part);
       ka.arg(1, ns);
-      ka.arg_ptr(2, static_cast<char*>(peer_tp_landing_) + half * tp_mail_bytes(d_.hidden));
+      ka.arg_ptr(2, peer_mail);
       ka.arg_ptr(3, static_cast<char*>(tp_landing_->ptr()) + half * tp_mail_bytes(d_.hidden));
       ka.arg_ptr(4, static_cast<char*>(tp_ctr_->ptr()) + half * tp_ctr_bytes(d_.hidden));
       ka.arg_ptr(5, tp_state_->ptr());
-      ka.arg(6, spin_limit_);
+      ka.arg(6, tp::spin_rounds(tp::Wait::Word));
       ka.arg(7, tp_.rank);
       ka.arg_ptr(8, b.post_a);
       ka.arg_ptr(9, b.post_ssa);
@@ -705,11 +926,16 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
     launch(kn, "post-add + norm", pg, M);
   };
   const auto post_add = [&](const void* post_w, const void* next_w) {
-    each(uint32_t(H), uint32_t(H), [&](const RowBufs& b, char*, uint32_t h) { post_add_half(b, h, 1u, post_w, next_w); });
+    const auto half = [&](const RowBufs& b, char*, uint32_t h) { post_add_half(b, h, 1u, post_w, next_w); };
+    if (post_row)
+      beside(uint32_t(H), uint32_t(H), half);
+    else
+      each(uint32_t(H), uint32_t(H), half);
   };
 
   if (is_tp()) L.copy(ctrl_->ptr(), ctrl_in_host_->ptr(), halves * sizeof(Control));
-  each(uint32_t(H), uint32_t(H), [&](const RowBufs& b, char* ctrl, uint32_t) {
+  if (tree) L.copy(tree_table_->ptr(), tree_host_->ptr(), rows * sizeof(TreeRow));
+  beside(uint32_t(H), uint32_t(H), [&](const RowBufs& b, char* ctrl, uint32_t) {
     l0::Kernel& emb = kernel(prep_s, "muse_embed");
     emb.group_size(512);
     emb.arg_ptr(0, ctrl + (M > 8 ? offsetof(Control, wide_cur) : offsetof(Control, cur_token)));
@@ -720,7 +946,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
     launch(emb, "embed + norm", 1, M);
   });
   tap(0);
-  each(uint32_t(H), uint32_t(H), [&](const RowBufs& b, char*, uint32_t) {
+  beside(uint32_t(H), uint32_t(H), [&](const RowBufs& b, char*, uint32_t) {
     l0::Kernel& nq = kernel(prep_s, "muse_norm_q");
     nq.group_size(512);
     nq.arg_ptr(0, b.h);
@@ -734,8 +960,8 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
     const bool sl = d_.is_sliding(l);
     gemv(L, ly.lin[0], all.xq, prof, "gemv q|k|v|g", rows, all.part);
     // every row's K and V are written before a row reads them
-    each(qkvg_n_loc(), q_n_loc(), [&](const RowBufs& b, char* ctrl, uint32_t) {
-      l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
+    beside(qkvg_n_loc(), q_n_loc(), [&](const RowBufs& b, char* ctrl, uint32_t h) {
+      l0::Kernel& ap = kernel((sl ? prep_s : prep_g) + form, "muse_attn_prep");
       ap.group_size(128);
       ap.arg_ptr(0, ctrl);
       ap.arg_ptr(1, b.part);
@@ -745,12 +971,14 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
       ap.arg_ptr(5, ly.k->ptr());
       ap.arg_ptr(6, ly.v->ptr());
       ap.arg_ptr(7, b.g);
+      if (!sl) ap.arg_ptr(8, pages_ptr());
+      if (tree) ap.arg_ptr(sl ? 8 : 9, table(h));
       launch(ap, "attn prep", 2 * q_heads_loc() + 2 * kv_heads_loc(), M);
     });
     // shared: a global layer's K/V unpacked once a work-group for all M rows (shares_blocks()).
     const bool use_shared = !sl && shared;
-    each(qkvg_n_loc(), q_n_loc(), [&](const RowBufs& b, char* ctrl, uint32_t) {
-      l0::Kernel& dec = kernel(sl ? attn_s : attn_g, use_shared ? "muse_attn_decode_shared" : "muse_attn_decode");
+    each(qkvg_n_loc(), q_n_loc(), [&](const RowBufs& b, char* ctrl, uint32_t h) {
+      l0::Kernel& dec = kernel((sl ? attn_s : attn_g) + form, use_shared ? "muse_attn_decode_shared" : "muse_attn_decode");
       dec.group_size(use_shared ? 32u * M : 32u);
       dec.arg_ptr(0, ctrl);
       dec.arg_ptr(1, b.qv);
@@ -763,8 +991,11 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
         dec.arg_ptr(4, ly.kv_so->ptr());
         dec.arg_ptr(5, b.attn_acc);
         dec.arg_ptr(6, b.attn_ms);
+        dec.arg_ptr(7, pages_ptr());
       }
-      launch(dec, sl ? "attn sliding" : "attn global", kv_heads_loc(), sl ? kSlidingTgt : ftgt, use_shared ? 1u : M);
+      if (tree) dec.arg_ptr(sl ? 6 : 8, table(h));
+      const uint32_t blocks = sl ? kSlidingTgt : M <= 2 ? kFullGroups / kv_heads_loc() : kFullTgt;
+      launch(dec, sl ? "attn sliding" : "attn global", kv_heads_loc(), blocks, use_shared ? 1u : M);
       if (sl) {
         l0::Kernel& red = kernel(attn_s, "muse_attn_reduce_gate_q");
         red.group_size(q_heads_loc() * 32u);
@@ -797,7 +1028,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
     gemv(L, ly.lin[1], all.xq, prof, "gemv o_proj", rows, all.part);
     post_add(norm_at(l, 1), norm_at(l, 2));
     gemv(L, ly.lin[2], all.xq, prof, "gemv gate|up", rows, all.part);
-    each(2 * inter_loc(), inter_loc(), [&](const RowBufs& b, char*, uint32_t) {
+    beside(2 * inter_loc(), inter_loc(), [&](const RowBufs& b, char*, uint32_t) {
       l0::Kernel& sw = kernel(prep_s, "muse_swiglu_q_sg");
       sw.group_size(1024);
       sw.arg_ptr(0, b.part);
@@ -811,7 +1042,7 @@ void MuseEngine::record_rows(l0::CmdList& L, uint32_t rows, const RowBufs& all, 
       const auto& tl = drafter_->desc().taps;
       for (uint32_t ti = 0; ti < tl.size(); ++ti) {
         if (tl[ti] == l) {
-          each(uint32_t(H), uint32_t(H), [&](const RowBufs& b, char*, uint32_t h) {
+          beside(uint32_t(H), uint32_t(H), [&](const RowBufs& b, char*, uint32_t h) {
             l0::Kernel& tc = kernel("muse_df_embed", "muse_df_tap_copy");
             tc.group_size(256);
             tc.arg_ptr(0, b.h);
@@ -878,8 +1109,8 @@ void MuseEngine::ensure_verify_scratch() {
   vb->part = up(nullptr, part * kMaxM * 4);
   vb->qv = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
   vb->g = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
-  vb->attn_acc = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * kDflashM * d_.head_dim * 4);
-  vb->attn_ms = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, full_tgt()) * kDflashM * 8);
+  vb->attn_acc = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kDflashM * d_.head_dim * 4);
+  vb->attn_ms = up(nullptr, size_t(q_heads_loc()) * std::max(kSlidingTgt, kFullTgt) * kDflashM * 8);
   vb->attn_out = up(nullptr, size_t(kMaxM) * q_n_loc() * 2);
   vb->logits = up(nullptr, size_t(kMaxM) * vocab_loc() * 4);
   vb->argmax_part = up(nullptr, size_t(kMaxM) * argmax_groups() * 2 * 4);
@@ -891,6 +1122,8 @@ void MuseEngine::ensure_verify_scratch() {
   vb->post_mh = up(nullptr, size_t(kMaxM) * (d_.hidden / 256) * 4);
   vb->post_mn = up(nullptr, size_t(kMaxM) * (d_.hidden / 256) * 4);
   verify_bufs_ = std::move(vb);
+  tree_table_ = up(nullptr, kMaxM * sizeof(TreeRow));
+  tree_host_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, tree_table_->size());
 }
 
 void MuseEngine::verify(const std::vector<uint32_t>& ids, std::vector<float>& logits_out) {
@@ -898,7 +1131,7 @@ void MuseEngine::verify(const std::vector<uint32_t>& ids, std::vector<float>& lo
   commit_spec(uint32_t(ids.size()));
 }
 
-void MuseEngine::attach_drafter(const std::string& draft_snapshot) {
+void MuseEngine::attach_drafter(const std::string& draft_snapshot, bool pairs) {
   if (drafter_) throw std::runtime_error("muse: drafter already attached");
   // Read mask token row (id 201818) from device embed_tokens and dequantize raw bf16((q + o) * s) -> fp32.
   const std::string dir = loader::resolve_snapshot(draft_snapshot);
@@ -937,12 +1170,12 @@ void MuseEngine::attach_drafter(const std::string& draft_snapshot) {
     tv.tp_state_bytes = tp_state_->size();
   }
   tv.mask_row = std::move(mask_row);
+  tv.pairs = pairs || takes_trees(kDflashM);
   drafter_ = std::make_unique<MuseDFlash>(ctx_, q_, imm_, dir, tv, seqs_);
   vram_used_ += drafter_->device_bytes();
   // Record dedicated M=1 step list with tap copies and clear cached verify lists so tap copies are included.
-  verify_lists_.clear();
-  shared_verify_lists_.clear();
-  tap_list_ = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx_));
+  for (auto* lists : {&verify_lists_, &shared_verify_lists_, &tree_lists_, &shared_tree_lists_}) lists->clear();
+  tap_list_ = std::make_unique<l0::CmdList>(l0::CmdList::regular_grouped(ctx_));
   record(*tap_list_, nullptr);
 }
 
@@ -952,43 +1185,160 @@ void MuseEngine::select_slot(uint32_t slot) {
   if (drafter_) drafter_->select_slot(slot);
 }
 
-void* MuseEngine::slot_k(uint32_t l, uint32_t s) const {
-  const Layer& ly = layers_[l];
-  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * kv_n_loc() * 2
-                                      : size_t(s) * max_len_ * kv_heads_loc() * 16 * 4;
-  return static_cast<uint8_t*>(ly.k->ptr()) + off;
+void* MuseEngine::ring_k(uint32_t l, uint32_t s) const {
+  return static_cast<uint8_t*>(layers_[l].k->ptr()) + size_t(s) * kRing * kv_n_loc() * 2;
 }
 
-void* MuseEngine::slot_v(uint32_t l, uint32_t s) const {
-  const Layer& ly = layers_[l];
-  const size_t off = d_.is_sliding(l) ? size_t(s) * kRing * kv_n_loc() * 2
-                                      : size_t(s) * max_len_ * kv_heads_loc() * 16 * 4;
-  return static_cast<uint8_t*>(ly.v->ptr()) + off;
+void* MuseEngine::ring_v(uint32_t l, uint32_t s) const {
+  return static_cast<uint8_t*>(layers_[l].v->ptr()) + size_t(s) * kRing * kv_n_loc() * 2;
 }
 
-void* MuseEngine::slot_kv_so(uint32_t l, uint32_t s) const {
-  const Layer& ly = layers_[l];
-  return static_cast<uint8_t*>(ly.kv_so->ptr()) + size_t(s) * max_len_ * kv_heads_loc() * 8 * 4;
-}
-
-l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M, bool shared) {
+l0::CmdList& MuseEngine::ensure_verify_list(uint32_t M, bool shared, bool tree) {
   ensure_verify_scratch();
-  auto& cache = shared ? shared_verify_lists_ : verify_lists_;
+  auto& cache = tree ? (shared ? shared_tree_lists_ : tree_lists_) : shared ? shared_verify_lists_ : verify_lists_;
   auto it = cache.find(M);
   if (it != cache.end()) return it->second;
-  l0::CmdList L = l0::CmdList::regular(ctx_);
+  l0::CmdList L = l0::CmdList::regular_grouped(ctx_);
   const RowBufs b{verify_bufs_->h->ptr(),        verify_bufs_->xq->ptr(),          verify_bufs_->part->ptr(),
                   verify_bufs_->qv->ptr(),       verify_bufs_->g->ptr(),           verify_bufs_->attn_acc->ptr(),
                   verify_bufs_->attn_ms->ptr(),  verify_bufs_->attn_out->ptr(),    verify_bufs_->logits->ptr(),
                   verify_bufs_->argmax_part->ptr(), verify_bufs_->sw_h->ptr(),     verify_bufs_->sw_amax->ptr(),
                   verify_bufs_->post_a->ptr(),   verify_bufs_->post_ssa->ptr(),    verify_bufs_->post_ssh->ptr(),
                   verify_bufs_->post_mh->ptr(),  verify_bufs_->post_mn->ptr()};
-  record_rows(L, M, b, nullptr, shared);
+  record_rows(L, M, b, nullptr, shared, tree);
   return cache.emplace(M, std::move(L)).first->second;
+}
+
+std::vector<ze_command_list_handle_t> MuseEngine::step_lists(l0::CmdList& list, uint32_t M) {
+  std::vector<ze_command_list_handle_t> h{list.handle()};
+  last_rows_ = M;
+  StepTopLogits& top = M > 1 ? top_rows_ : top_one_;
+  top.drop();
+  if (!rows_top_ || !top_) return h;
+  const l0::Mem& logits = M > 1 ? *verify_bufs_->logits : *logits_;
+  const l0::Mem& scratch = M > 1 ? *verify_bufs_->attn_acc : *attn_acc_;
+  if (l0::CmdList* l = top.list(ctx_, *top_, logits.ptr(), logits.size(), M, scratch.ptr(), scratch.size()))
+    h.push_back(l->handle());
+  return h;
+}
+
+void MuseEngine::execute(l0::CmdList& list, uint32_t M, const std::vector<RowRun>* rows) {
+  if (held_.on_cards()) draft_end();
+  std::vector<ze_command_list_handle_t> h = step_lists(list, M);
+  if (rows) {
+    if (!rows_out_) {
+      ctrl_out_host_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, 2 * sizeof(Control));
+      rows_out_.emplace(l0::CmdList::regular(ctx_));
+      rows_out_->copy(ctrl_out_host_->ptr(), ctrl_->ptr(), 2 * sizeof(Control));
+      rows_out_->close();
+    }
+    h.push_back(rows_out_->handle());
+  }
+  q_.execute(uint32_t(h.size()), h.data(), &fence_);
+  if (drafter_) drafter_->project_step(M);
+  std::exception_ptr behind;   // thrown once the step has ended
+  if (rows && held_.at == HeldDraft::At::Asked) {
+    try {
+      submit_behind(*rows);
+    } catch (...) {
+      behind = std::current_exception();
+    }
+  }
+  fence_.wait();
+  if (behind) std::rethrow_exception(behind);
+}
+
+// --- the next round's draft behind the running row step (runtime/held_draft.h) --------------------------------------
+bool MuseEngine::draft_behind(const std::vector<DraftRun>& runs) {
+  draft_end();
+  std::vector<uint32_t> ks;
+  for (const DraftRun& r : runs) ks.push_back(r.k);
+  if (draft_pass_rows(ks) == 0) return false;
+  held_ = {.at = HeldDraft::At::Asked};
+  held_runs_ = runs;
+  return true;
+}
+
+std::vector<MuseDFlash::SlotRows> MuseEngine::most_rows(const std::vector<RowRun>& runs,
+                                                        const std::vector<DraftRun>& drafts) const {
+  std::vector<MuseDFlash::SlotRows> most;
+  uint32_t row = 0;
+  for (const RowRun& r : runs) {
+    if (std::ranges::find(drafts, r.slot, &DraftRun::slot) != drafts.end())
+      most.push_back({r.slot, slots_[r.slot].pos, uint32_t(r.ids.size()), row});
+    row += uint32_t(r.ids.size());
+  }
+  return most;
+}
+
+std::vector<ze_command_list_handle_t> MuseEngine::behind_lists(const std::vector<MuseDFlash::SlotRows>& most,
+                                                               const std::vector<MuseDFlash::SlotDraft>& drafts, bool trees) {
+  std::vector<ze_command_list_handle_t> h = drafter_->behind_lists(most, drafts);   // the last moves have ended too
+  held_moves_ = trees;
+  if (!trees) return h;
+  if (!moves_) record_moves();
+  h.insert(h.begin(), moves_->list().handle());
+  return h;
+}
+
+void MuseEngine::behind_fill(const std::vector<MuseDFlash::SlotRows>& most, const std::vector<MuseDFlash::SlotRows>& kept,
+                             const std::vector<MuseDFlash::SlotDraft>& drafts, bool none) {
+  if (none && moves_) moves_->clear();
+  if (held_moves_) moves_->fill();
+  drafter_->behind_fill(most, kept, drafts, none);
+}
+
+void MuseEngine::submit_behind(const std::vector<RowRun>& runs) {
+  held_.at = HeldDraft::At::None;
+  held_most_ = most_rows(runs, held_runs_);
+  held_kept_.clear();
+  if (!gate_) gate_ = std::make_unique<l0::Gate>(std::vector<l0::Context*>{&ctx_});
+  std::vector<ze_command_list_handle_t> h = behind_lists(held_most_, slot_drafts(held_runs_), has_trees(runs));
+  h.insert(h.begin(), gate_->list(0));
+  if (!held_fence_) held_fence_.emplace(q_);
+  gate_->shut();
+  q_.execute(uint32_t(h.size()), h.data(), &*held_fence_);
+  held_.at = HeldDraft::At::Shut;
+}
+
+void MuseEngine::release_draft(const std::vector<DraftRun>& runs, bool empty) {
+  if (!draft_shut()) throw std::logic_error("muse: no draft waits behind the row step");
+  if (const std::exception_ptr err = held_.release(*gate_, empty, [&](bool none) {
+        behind_fill(held_most_, held_kept_, slot_drafts(none ? held_runs_ : runs), none);
+      })) {
+    draft_end();
+    std::rethrow_exception(err);
+  }
+}
+
+void MuseEngine::draft_end() {
+  if (held_.at == HeldDraft::At::None) return;
+  if (draft_shut()) release_draft(held_runs_, true);
+  if (std::exchange(held_.at, HeldDraft::At::None) == HeldDraft::At::Runs) held_fence_->wait();
+}
+
+void MuseEngine::recommit(uint32_t slot, uint32_t fewer) {
+  draft_end();
+  slots_.at(slot).pos -= fewer;
+}
+
+void MuseEngine::read_rows(uint32_t r0, uint32_t n, float* dst) {
+  const float* from = rows_logits() + size_t(r0) * d_.vocab;
+  const size_t bytes = size_t(n) * d_.vocab * sizeof(float);
+  if (draft_shut()) gate_->read(0, dst, from, bytes);
+  else imm_.copy(dst, from, bytes);
+}
+
+bool MuseEngine::read_top_rows(uint32_t r0, uint32_t n, uint32_t* ids, float* logits) {
+  const StepTopLogits& top = last_rows_ > 1 ? top_rows_ : top_one_;
+  if (!top.has(r0 + n)) return false;
+  top.take(*top_, r0, n, 0, ids, logits, kTopLogits);
+  return true;
 }
 
 const dflash::DFlashDraftOut& MuseEngine::propose(uint32_t anchor, uint32_t k, float temperature, uint64_t seed) {
   if (!drafter_) throw std::runtime_error("muse: propose called without attached drafter");
+  draft_end();
   return drafter_->draft(anchor, cur().pos, k, temperature, seed);
 }
 
@@ -1000,6 +1350,7 @@ std::vector<MuseDFlash::SlotDraft> MuseEngine::slot_drafts(const std::vector<Dra
 }
 
 void MuseEngine::draft_rows(const std::vector<DraftRun>& runs) {
+  draft_end();
   const std::vector<MuseDFlash::SlotDraft> drafts = slot_drafts(runs);
   drafter_->draft_rows(drafts);
 }
@@ -1008,6 +1359,7 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
   const uint32_t n = uint32_t(ids.size());
   if (n == 0 || n > 16) throw std::invalid_argument("muse: verify expects 1..16 ids");
   if (cur().pos + n > max_len_) throw std::out_of_range("muse: verify past max_len");
+  need_pages(cur_slot_, cur().pos + n, cur().pos, "verify");
   logits_out.resize(size_t(n) * d_.vocab);
   cur().spec_verified_n = n;
   if (n == 1) {
@@ -1018,11 +1370,10 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
     if (seqs_ > 1) {
       c.deep_cur[0] = cur().pos;
       c.deep_cur[16] = cur_slot_;
-      c.deep_cur[32] = max_len_;
+      c.deep_cur[32] = kv_stride();
     }
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-    q_.execute(tap_list_ ? *tap_list_ : list_, &fence_);
-    fence_.wait();
+    execute(tap_list_ ? *tap_list_ : list_, 1);
     read_logits(logits_out);
     cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + 1);
     return;
@@ -1045,11 +1396,10 @@ void MuseEngine::verify_spec(const std::vector<uint32_t>& ids, std::vector<float
       c.deep_cur[i] = cur().pos;
       c.deep_cur[16 + i] = cur_slot_;
     }
-    c.deep_cur[32] = max_len_;
+    c.deep_cur[32] = kv_stride();
   }
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-  q_.execute(vl, &fence_);
-  fence_.wait();
+  execute(vl, M);
   imm_.copy(logits_out.data(), verify_bufs_->logits->ptr(), size_t(n) * d_.vocab * sizeof(float));
   cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + n);
 }
@@ -1058,6 +1408,7 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
   const uint32_t n = uint32_t(ids.size());
   if (n == 0 || n > 16) throw std::invalid_argument("muse: verify expects 1..16 ids");
   if (cur().pos + n > max_len_) throw std::out_of_range("muse: verify past max_len");
+  need_pages(cur_slot_, cur().pos + n, cur().pos, "verify");
   cur().spec_verified_n = n;
   if (n == 1) {
     Control c{};
@@ -1067,11 +1418,10 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
     if (seqs_ > 1) {
       c.deep_cur[0] = cur().pos;
       c.deep_cur[16] = cur_slot_;
-      c.deep_cur[32] = max_len_;
+      c.deep_cur[32] = kv_stride();
     }
     imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-    q_.execute(tap_list_ ? *tap_list_ : list_, &fence_);
-    fence_.wait();
+    execute(tap_list_ ? *tap_list_ : list_, 1);
     imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
     cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + 1);
     return {c.out_token[0]};
@@ -1094,11 +1444,10 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
       c.deep_cur[i] = cur().pos;
       c.deep_cur[16 + i] = cur_slot_;
     }
-    c.deep_cur[32] = max_len_;
+    c.deep_cur[32] = kv_stride();
   }
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-  q_.execute(vl, &fence_);
-  fence_.wait();
+  execute(vl, M);
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
   cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos + n);
   const uint32_t* out_src = M > 8 ? c.wide_out : c.out_token;
@@ -1108,7 +1457,8 @@ std::vector<uint32_t> MuseEngine::verify_spec_greedy(const std::vector<uint32_t>
 void MuseEngine::commit_spec(uint32_t keep_n) {
   if (keep_n == 0 || keep_n > cur().spec_verified_n)
     throw std::invalid_argument("muse: commit_spec keep_n out of range");
-  if (drafter_) drafter_->project_commit(cur().pos, keep_n);
+  draft_end();
+  if (drafter_) drafter_->commit({{cur_slot_, cur().pos, keep_n, 0}});
   cur().pos += keep_n;
   cur().spec_verified_n = 0;
   Control c{};
@@ -1116,18 +1466,22 @@ void MuseEngine::commit_spec(uint32_t keep_n) {
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
 }
 
-MuseEngine::RowsCall MuseEngine::rows_call(const std::vector<RowRun>& runs) const {
+MuseEngine::RowsCall MuseEngine::place_rows(const std::vector<RowRun>& runs, std::span<const uint32_t> at,
+                                            uint32_t max_len, uint32_t max_rows, uint32_t stride) {
   RowsCall call;
   for (const RowRun& r : runs) {
-    if (r.slot >= seqs_) throw std::out_of_range("muse: verify_rows slot out of range");
+    if (r.slot >= at.size()) throw std::out_of_range("muse: verify_rows slot out of range");
     if (r.ids.empty()) throw std::invalid_argument("muse: verify_rows empty run");
-    if (slots_[r.slot].pos + uint32_t(r.ids.size()) > max_len_)
+    if (at[r.slot] + uint32_t(r.ids.size()) > max_len)
       throw std::out_of_range("muse: verify_rows past max_len");
+    if (!r.parent.empty() && (r.parent.size() != r.ids.size() || r.ids.size() > kDflashM))
+      throw std::invalid_argument("muse: verify_rows expects a parent for each of a tree's 1..16 rows");
+    call.tree = call.tree || !is_chain(r.parent);
     call.total += uint32_t(r.ids.size());
   }
-  if (call.total == 0 || call.total > max_rows())
-    throw std::invalid_argument("muse: verify_rows expects 1.." + std::to_string(max_rows()) + " total rows");
-  while (call.M < call.total) call.M <<= 1;
+  if (call.total == 0 || call.total > max_rows)
+    throw std::invalid_argument("muse: verify_rows expects 1.." + std::to_string(max_rows) + " total rows");
+  while (call.M < call.total || (call.tree && call.M < 8)) call.M <<= 1;   // trees have lists of 8 rows and more
   const uint32_t per = std::min(call.M, kDflashM);   // a Control's rows
   uint32_t row = 0;
   const auto put = [&](uint32_t id, uint32_t pos, uint32_t slot) {
@@ -1137,16 +1491,37 @@ MuseEngine::RowsCall MuseEngine::rows_call(const std::vector<RowRun>& runs) cons
     c.deep_cur[i] = pos;
     c.deep_cur[16 + i] = slot;
   };
-  for (const RowRun& r : runs)
-    for (uint32_t j = 0; j < uint32_t(r.ids.size()); ++j) put(r.ids[j], slots_[r.slot].pos + j, r.slot);
-  while (row < call.M) put(runs[0].ids[0], slots_[runs[0].slot].pos, runs[0].slot);
+  for (const RowRun& r : runs) {
+    const uint32_t n = uint32_t(r.ids.size());
+    if (call.tree) {   // a chain beside a tree has a table too
+      std::vector<uint8_t> line(n);
+      for (uint32_t j = 1; j < n; ++j) line[j] = uint8_t(j - 1);
+      runtime::tree_rows(r.parent.empty() ? line : r.parent, &call.table[row]);
+    }
+    for (uint32_t j = 0; j < n; ++j) {   // a row's position is its depth's
+      const uint32_t depth = call.tree ? call.table[row].depth : j;
+      call.deepest = std::max(call.deepest, depth);
+      put(r.ids[j], at[r.slot] + depth, r.slot);
+    }
+  }
+  while (row < call.M) put(runs[0].ids[0], at[runs[0].slot], runs[0].slot);
   for (uint32_t h = 0; h < call.M / per; ++h) {
     call.ctrl[h].n_active = std::min(per, call.total - h * per);
-    call.ctrl[h].deep_cur[32] = max_len_;
+    call.ctrl[h].deep_cur[32] = stride;
   }
+  return call;
+}
+
+MuseEngine::RowsCall MuseEngine::rows_call(const std::vector<RowRun>& runs) const {
+  std::vector<uint32_t> at;
+  for (const SlotState& s : slots_) at.push_back(s.pos);
+  RowsCall call = place_rows(runs, at, max_len_, max_rows(), kv_stride());
+  if (call.tree && !takes_trees(call.M))
+    throw std::invalid_argument("muse: verify_rows: no kernels for draft trees in a list of " + std::to_string(call.M) +
+                                " rows");
   // one request's rows, a run of positions
   call.shared = runs.size() == 1 && call.M <= kDflashM &&
-                shares_blocks(call.M, slots_[runs[0].slot].pos, slots_[runs[0].slot].pos + call.total - 1);
+                shares_blocks(call.M, at[runs[0].slot], at[runs[0].slot] + call.deepest);
   return call;
 }
 
@@ -1158,14 +1533,20 @@ void MuseEngine::note_rows(const std::vector<RowRun>& runs) {
   }
 }
 
+void MuseEngine::stage_tree(const RowsCall& call) {
+  if (call.tree) std::memcpy(tree_host_->ptr(), call.table.data(), tree_host_->size());
+}
+
 std::vector<uint32_t> MuseEngine::verify_rows(const std::vector<RowRun>& runs, std::vector<float>* logits_out) {
   RowsCall call = rows_call(runs);
+  for (const RowRun& r : runs)
+    need_pages(r.slot, slots_[r.slot].pos + uint32_t(r.ids.size()), slots_[r.slot].pos, "verify_rows");
   note_rows(runs);
-  l0::CmdList& vl = ensure_verify_list(call.M, call.shared);
+  l0::CmdList& vl = ensure_verify_list(call.M, call.shared, call.tree);
+  stage_tree(call);
   imm_.copy(ctrl_->ptr(), call.ctrl.data(), call.bytes());
-  q_.execute(vl, &fence_);
-  fence_.wait();
-  imm_.copy(call.ctrl.data(), ctrl_->ptr(), call.bytes());
+  execute(vl, call.M, &runs);
+  std::memcpy(call.ctrl.data(), ctrl_out_host_->ptr(), call.bytes());
   if (logits_out) {
     logits_out->resize(size_t(call.total) * d_.vocab);
     imm_.copy(logits_out->data(), verify_bufs_->logits->ptr(), size_t(call.total) * d_.vocab * sizeof(float));
@@ -1175,19 +1556,83 @@ std::vector<uint32_t> MuseEngine::verify_rows(const std::vector<RowRun>& runs, s
   return ids;
 }
 
-void MuseEngine::commit_rows(const std::vector<CommitRun>& runs) {
+void MuseEngine::record_moves() {
+  moves_ = std::make_unique<RowMover>(ctx_);
+  std::vector<void*> rings, codes, scales;   // of one row size each
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    const Layer& ly = layers_[l];
+    for (void* p : {ly.k->ptr(), ly.v->ptr()}) (d_.is_sliding(l) ? rings : codes).push_back(p);
+    if (!d_.is_sliding(l)) scales.push_back(ly.kv_so->ptr());
+  }
+  const auto kind = [&](std::vector<void*> bufs, size_t row) { return moves_->kind(std::move(bufs), row, row); };
+  move_ring_ = kind(std::move(rings), ring_row());
+  move_codes_ = kind(std::move(codes), codes_row());
+  move_scales_ = kind(std::move(scales), scales_row());
+  move_draft_ = kind(drafter_->step_rows(), drafter_->step_row_bytes());
+  moves_->record();
+}
+
+MuseEngine::RowPlace MuseEngine::row_place(uint32_t slot, uint32_t pos, std::span<const uint32_t> held) {
+  if (pos / kKvPage >= held.size()) throw std::out_of_range("muse: a row past its request's pages");
+  return {uint64_t(slot) * kRing + pos % kRing, uint64_t(held[pos / kKvPage]) * kKvPage + pos % kKvPage};
+}
+
+void MuseEngine::add_moves(const CommitRun& r) {
+  path_moves(r.path, [&](uint32_t from, uint32_t to) {
+    if (!moves_) record_moves();
+    const uint32_t pos = slots_[r.slot].pos;
+    const RowPlace a = row_place(r.slot, pos + from, pool_.pages_of(r.slot)),
+                   b = row_place(r.slot, pos + to, pool_.pages_of(r.slot));
+    moves_->add(r.slot, move_ring_, a.ring * ring_row(), b.ring * ring_row());
+    moves_->add(r.slot, move_codes_, a.pool * codes_row(), b.pool * codes_row());
+    moves_->add(r.slot, move_scales_, a.pool * scales_row(), b.pool * scales_row());
+    moves_->add(r.slot, move_draft_, drafter_->step_row_at(r.row_off + from), drafter_->step_row_at(r.row_off + to));
+  });
+}
+
+std::vector<MuseDFlash::SlotRows> MuseEngine::kept_rows(const std::vector<CommitRun>& runs) {
   std::vector<MuseDFlash::SlotRows> rows;
   for (const CommitRun& r : runs) {
-    if (r.slot >= seqs_) throw std::out_of_range("muse: commit_rows slot out of range");
-    const SlotState& st = slots_[r.slot];
-    if (r.keep_n == 0 || (st.spec_verified_n > 0 && r.keep_n > st.spec_verified_n))
-      throw std::invalid_argument("muse: commit_rows keep_n out of range");
-    rows.push_back({r.slot, st.pos, r.keep_n, r.row_off});
+    add_moves(r);
+    rows.push_back({r.slot, slots_[r.slot].pos, r.keep_n, r.row_off});
   }
-  if (drafter_) drafter_->project_rows(rows);
+  return rows;
+}
+
+void MuseEngine::store_kept(const std::vector<CommitRun>& runs) {
+  const std::vector<MuseDFlash::SlotRows> rows = kept_rows(runs);
+  if (moves_ && !moves_->empty()) {
+    drafter_->commit_wait();   // the moves before these have read their tables
+    moves_->fill();
+    q_.execute(moves_->list());   // the drafter's store runs behind it, with the fence of both
+  }
+  drafter_->commit(rows);
+}
+
+void MuseEngine::commit_rows(const std::vector<CommitRun>& runs) {
+  check_commit(runs);
+  if (draft_shut()) {
+    for (const MuseDFlash::SlotRows& r : kept_rows(runs)) held_kept_.push_back(r);   // the draft that waits stores them first
+  } else if (drafter_) {
+    draft_end();
+    store_kept(runs);
+  }
   for (const CommitRun& r : runs) {
     slots_[r.slot].pos += r.keep_n;
     slots_[r.slot].spec_verified_n = 0;
+  }
+}
+
+void MuseEngine::check_commit(const std::vector<CommitRun>& runs) const {
+  for (const CommitRun& r : runs) {
+    if (r.slot >= seqs_) throw std::out_of_range("muse: commit_rows slot out of range");
+    const uint32_t verified = slots_[r.slot].spec_verified_n;
+    if (r.keep_n == 0 || (verified > 0 && r.keep_n > verified))
+      throw std::invalid_argument("muse: commit_rows keep_n out of range");
+    if (r.path.empty()) continue;
+    if (!drafter_ || r.path.size() != r.keep_n || r.path[0] != 0 || !std::ranges::is_sorted(r.path, std::less_equal<>{}) ||
+        r.path.back() >= verified)
+      throw std::invalid_argument("muse: commit_rows expects a path of keep_n verified rows, the anchor's first");
   }
 }
 
@@ -1197,12 +1642,12 @@ void MuseEngine::set_media(std::shared_ptr<const PromptMedia> m) {
   cur().media = std::move(m);
 }
 
-void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* prof,
-                              const std::vector<MediaSlice>& media_slices, uint32_t tap_row0, uint32_t tap_rows) {
+void MuseEngine::record_chunk(l0::CmdList& L, std::span<const PassRun> runs, uint32_t C, Prof* prof,
+                              const std::vector<MediaSlice>& media_slices) {
   auto launch = [&](l0::Kernel& k, const std::string& fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
-  const std::string prep_s = "muse_prep_M4096_W2048_R8192", prep_g = "muse_prep_M4096_W0";
+  const std::string prep_s = "muse_prep_M4096_W2048_R8192", prep_g = kernels::kv_paged("muse_prep_M4096_W0");
   const std::string prep_i8 = "muse_prep_M4096_I8";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp128 = (C + 127) / 128 * 128,
                  Mp64 = (C + 63) / 64 * 64;
@@ -1249,8 +1694,9 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       launch(gm, "gemm " + name, Mp_i8 / 128, w.N / 256);
       return;
     }
-    void* w_ptr = w.bf16_w ? w.bf16_w->ptr() : pf_w_->ptr();
-    if (!w.bf16_w || !w.bf16_ready) {
+    void* const copy = weight_copy(w);
+    void* const w_ptr = copy ? copy : pf_w_->ptr();
+    if (!copy || !w.bf16_ready) {
       l0::Kernel& dq = kernel(prep_s, "muse_dequant");
       dq.group_size(256);
       dq.arg_ptr(0, w.codes->ptr());
@@ -1260,7 +1706,7 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       dq.arg(4, w.K);
       dq.arg(5, w.N);
       launch(dq, "dequant " + name, w.N / 256, w.K / 8);
-      if (w.bf16_w) w.bf16_ready = true;
+      w.bf16_ready = copy != nullptr;
     }
     l0::Kernel& gm = kernel("pf_gemm_T0_B16_RG8", "pf_gemm");
     gm.group_size(512);
@@ -1310,93 +1756,109 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
     Layer& ly = layers_[l];
     const bool sl = d_.is_sliding(l);
     linear(ly.lin[0], H, "q|k|v|g");
-    void* k_ptr = slot_k(l, cur_slot_);
-    void* v_ptr = slot_v(l, cur_slot_);
-    const uint32_t depth = pos + C;
-    if (use_w4a8 && sl) {
-      l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
-      ap.group_size(128);
-      ap.arg_ptr(0, ctrl_->ptr());
-      ap.arg_ptr(1, pf_part_->ptr());
-      ap.arg_ptr(2, rope_->ptr());
-      ap.arg_ptr(3, pf_q_->ptr());
-      ap.arg_ptr(4, k_ptr);
-      ap.arg_ptr(5, v_ptr);
-      ap.arg_ptr(6, pf_g_->ptr());
-      launch(ap, "attn prep", (2 * d_.q_heads + 2 * d_.kv_heads) / 4, C);
-    } else {
-      l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
-      ap.group_size(128);
-      ap.arg_ptr(0, ctrl_->ptr());
-      ap.arg_ptr(1, pf_part_->ptr());
-      ap.arg(2, one);
-      ap.arg_ptr(3, sl ? rope_->ptr() : slot_kv_so(l, cur_slot_));
-      ap.arg_ptr(4, pf_q_->ptr());
-      ap.arg_ptr(5, k_ptr);
-      ap.arg_ptr(6, v_ptr);
-      ap.arg_ptr(7, pf_g_->ptr());
-      launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, C);
+    // Each request's rows of the pass: their rotary positions, cache rows and gates, then its attention.
+    const auto row = [](void* p, uint32_t r, size_t n) { return static_cast<char*>(p) + size_t(r) * n * 2u; };
+    const auto kv_of = [&](const PassRun& r) {
+      return sl ? std::pair{ring_k(l, r.slot), ring_v(l, r.slot)} : std::pair<void*, void*>{ly.k->ptr(), ly.v->ptr()};
+    };
+    for (size_t i = 0; i < runs.size(); ++i) {
+      const PassRun& r = runs[i];
+      const auto [k_ptr, v_ptr] = kv_of(r);
+      const void* ctrl = pf_ctrl_->as<Control>() + i;
+      void* const part = row(pf_part_->ptr(), r.row0, qkvg_n_loc());
+      void* const q = row(pf_q_->ptr(), r.row0, d_.q_n());
+      void* const g = row(pf_g_->ptr(), r.row0, d_.q_n());
+      if (use_w4a8 && sl) {
+        l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
+        ap.group_size(128);
+        ap.arg_ptr(0, ctrl);
+        ap.arg_ptr(1, part);
+        ap.arg_ptr(2, rope_->ptr());
+        ap.arg_ptr(3, q);
+        ap.arg_ptr(4, k_ptr);
+        ap.arg_ptr(5, v_ptr);
+        ap.arg_ptr(6, g);
+        launch(ap, "attn prep", (2 * d_.q_heads + 2 * d_.kv_heads) / 4, r.rows);
+      } else {
+        l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
+        ap.group_size(128);
+        ap.arg_ptr(0, ctrl);
+        ap.arg_ptr(1, part);
+        ap.arg(2, one);
+        ap.arg_ptr(3, sl ? rope_->ptr() : ly.kv_so->ptr());
+        ap.arg_ptr(4, q);
+        ap.arg_ptr(5, k_ptr);
+        ap.arg_ptr(6, v_ptr);
+        ap.arg_ptr(7, g);
+        if (!sl) ap.arg_ptr(8, slot_pages_ptr(r.slot));
+        launch(ap, "attn prep", 2 * d_.q_heads + 2 * d_.kv_heads, r.rows);
+      }
     }
-    if (!sl) {
-      // One-pass widen of this global layer's packed 4-bit K/V [0..pos+C) into reusable bf16 scratch (1 KiB/pos).
-      l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
-      wd.group_size(256);
-      wd.arg_ptr(0, k_ptr);
-      wd.arg_ptr(1, v_ptr);
-      wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
-      wd.arg_ptr(3, pf_wk_->ptr());
-      wd.arg_ptr(4, pf_wv_->ptr());
-      wd.arg(5, depth);
-      launch(wd, "kv widen", (depth + 15) / 16, d_.kv_heads, 1);
-    }
-    // l0-int8's global short chunks at deep context split the key range across grid.z into dead pf_part_ scratch
-    // (zero extra VRAM). The split's spans follow the chunk's length and depth, so its rows round as no other chunk's
-    // do: l0, and l0-int8 under --deterministic, keep the single-pass walk, whose rows are a function of their
-    // position alone, and a prefix cache hit's tail is then a cold run's bit for bit.
-    if (!sl && pf_w4a8_ && !deterministic_ && C <= split_rows(1) && depth >= 4096u) {
-      const uint32_t nsp_tgt = std::clamp(256u / std::max(C, 1u), 2u, 16u);
-      const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
-      const uint32_t nsp = (depth + span - 1u) / span;
-      const size_t op_bytes = size_t(nsp) * C * d_.q_n() * 4;
-      const size_t ml_off = (op_bytes + 255u) & ~size_t(255u);
-      void* op_ptr = pf_part_->ptr();
-      void* ml_ptr = static_cast<char*>(pf_part_->ptr()) + ml_off;
-      l0::Kernel& fa = kernel(flash_g_split, "muse_pf_flash_attn");
-      fa.group_size(64);
-      fa.arg_ptr(0, pf_q_->ptr());
-      fa.arg_ptr(1, pf_wk_->ptr());
-      fa.arg_ptr(2, pf_wv_->ptr());
-      fa.arg_ptr(3, op_ptr);
-      fa.arg_ptr(4, ml_ptr);
-      fa.arg(5, pos);
-      fa.arg(6, C);
-      fa.arg(7, span);
-      launch(fa, "flash global", (C + 1) / 2, d_.kv_heads, nsp);
-      l0::Kernel& mg = kernel(flash_g_split, "muse_pf_attn_merge");
-      mg.group_size(d_.head_dim);
-      mg.arg_ptr(0, op_ptr);
-      mg.arg_ptr(1, ml_ptr);
-      mg.arg_ptr(2, pf_attn_->ptr());
-      mg.arg(3, pos);
-      mg.arg(4, C);
-      mg.arg(5, nsp);
-      mg.arg(6, span);
-      launch(mg, "flash global", d_.q_heads, C, 1);
-    } else {
-      // Split global layers into 256-row sub-launches (= 1 full GPU wave of 256 WGs) so every WG walks KV tiles in
-      // lockstep inside L2 (-10% at 128k, -16% at 336k on BF16).
-      const uint32_t sub_rows = sl ? C : 256u;
-      for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
-        const uint32_t rc = std::min(sub_rows, C - r0);
-        l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+    for (const PassRun& r : runs) {
+      const auto [k_ptr, v_ptr] = kv_of(r);
+      const uint32_t depth = r.pos + r.rows;
+      if (!sl) {
+        // One-pass widen of the request's packed 4-bit K/V [0, depth) of this global layer into reusable bf16 scratch.
+        l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
+        wd.group_size(256);
+        wd.arg_ptr(0, k_ptr);
+        wd.arg_ptr(1, v_ptr);
+        wd.arg_ptr(2, ly.kv_so->ptr());
+        wd.arg_ptr(3, pf_wk_->ptr());
+        wd.arg_ptr(4, pf_wv_->ptr());
+        wd.arg(5, depth);
+        wd.arg_ptr(6, slot_pages_ptr(r.slot));
+        launch(wd, "kv widen", (depth + 15) / 16, d_.kv_heads, 1);
+      }
+      // l0-int8's global short chunks at deep context split the key range across grid.z into dead pf_part_ scratch
+      // (zero extra VRAM). The split's spans follow the chunk's length and depth, so its rows round as no other chunk's
+      // do: l0, and l0-int8 under --deterministic, keep the single-pass walk, whose rows are a function of their
+      // position alone, and a prefix cache hit's tail is then a cold run's bit for bit.
+      if (!sl && pf_w4a8_ && !deterministic_ && !r.one_walk && r.rows <= split_rows(1) && depth >= 4096u) {
+        const uint32_t nsp_tgt = std::clamp(256u / std::max(r.rows, 1u), 2u, 16u);
+        const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
+        const uint32_t nsp = (depth + span - 1u) / span;
+        const size_t op_bytes = size_t(nsp) * r.rows * d_.q_n() * 4;
+        const size_t ml_off = (op_bytes + 255u) & ~size_t(255u);
+        void* op_ptr = pf_part_->ptr();
+        void* ml_ptr = static_cast<char*>(pf_part_->ptr()) + ml_off;
+        l0::Kernel& fa = kernel(flash_g_split, "muse_pf_flash_attn");
         fa.group_size(64);
-        fa.arg_ptr(0, static_cast<char*>(pf_q_->ptr()) + size_t(r0) * d_.q_n() * 2u);
-        fa.arg_ptr(1, sl ? k_ptr : pf_wk_->ptr());
-        fa.arg_ptr(2, sl ? v_ptr : pf_wv_->ptr());
-        fa.arg_ptr(3, static_cast<char*>(pf_attn_->ptr()) + size_t(r0) * d_.q_n() * 2u);
-        fa.arg(4, pos + r0);
-        fa.arg(5, rc);
-        launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, d_.kv_heads, 1);
+        fa.arg_ptr(0, row(pf_q_->ptr(), r.row0, d_.q_n()));
+        fa.arg_ptr(1, pf_wk_->ptr());
+        fa.arg_ptr(2, pf_wv_->ptr());
+        fa.arg_ptr(3, op_ptr);
+        fa.arg_ptr(4, ml_ptr);
+        fa.arg(5, r.pos);
+        fa.arg(6, r.rows);
+        fa.arg(7, span);
+        launch(fa, "flash global", (r.rows + 1) / 2, d_.kv_heads, nsp);
+        l0::Kernel& mg = kernel(flash_g_split, "muse_pf_attn_merge");
+        mg.group_size(d_.head_dim);
+        mg.arg_ptr(0, op_ptr);
+        mg.arg_ptr(1, ml_ptr);
+        mg.arg_ptr(2, row(pf_attn_->ptr(), r.row0, d_.q_n()));
+        mg.arg(3, r.pos);
+        mg.arg(4, r.rows);
+        mg.arg(5, nsp);
+        mg.arg(6, span);
+        launch(mg, "flash global", d_.q_heads, r.rows, 1);
+      } else {
+        // Split global layers into 256-row sub-launches (= 1 full GPU wave of 256 WGs) so every WG walks KV tiles in
+        // lockstep inside L2 (-10% at 128k, -16% at 336k on BF16).
+        const uint32_t sub_rows = sl ? r.rows : 256u;
+        for (uint32_t r0 = 0; r0 < r.rows; r0 += sub_rows) {
+          const uint32_t rc = std::min(sub_rows, r.rows - r0);
+          l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+          fa.group_size(64);
+          fa.arg_ptr(0, row(pf_q_->ptr(), r.row0 + r0, d_.q_n()));
+          fa.arg_ptr(1, sl ? k_ptr : pf_wk_->ptr());
+          fa.arg_ptr(2, sl ? v_ptr : pf_wv_->ptr());
+          fa.arg_ptr(3, row(pf_attn_->ptr(), r.row0 + r0, d_.q_n()));
+          fa.arg(4, r.pos + r0);
+          fa.arg(5, rc);
+          launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, d_.kv_heads, 1);
+        }
       }
     }
     l0::Kernel& gq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_gate_q_tab");
@@ -1462,18 +1924,21 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
       pa2.arg_ptr(5, pf_xq_->ptr());
     }
     launch(pa2, "post-add + norm", 1, C);
-    if (drafter_ && tap_rows > 0) {
+    if (drafter_) {
       const auto& tl = drafter_->desc().taps;
       for (uint32_t ti = 0; ti < tl.size(); ++ti) {
         if (tl[ti] == l) {
-          l0::Kernel& tc = kernel("muse_df_embed", "muse_df_tap_copy");
-          tc.group_size(256);
-          tc.arg_ptr(0, static_cast<const char*>(pf_h_->ptr()) + size_t(tap_row0) * H * 2);
-          tc.arg_ptr(1, drafter_->pf_taps_ptr());
-          tc.arg(2, ti);
-          tc.arg(3, uint32_t(tl.size()));
-          tc.arg(4, 0u);
-          launch(tc, "dflash tap", (H + 255u) / 256u, tap_rows);
+          for (const PassRun& r : runs) {
+            if (r.tap_rows == 0) continue;
+            l0::Kernel& tc = kernel("muse_df_embed", "muse_df_tap_copy");
+            tc.group_size(256);
+            tc.arg_ptr(0, static_cast<const char*>(pf_h_->ptr()) + size_t(r.row0 + r.tap_row0) * H * 2);
+            tc.arg_ptr(1, drafter_->pf_taps_ptr(0, r.tap_at));
+            tc.arg(2, ti);
+            tc.arg(3, uint32_t(tl.size()));
+            tc.arg(4, 0u);
+            launch(tc, "dflash tap", (H + 255u) / 256u, r.tap_rows);
+          }
           break;
         }
       }
@@ -1481,15 +1946,19 @@ void MuseEngine::record_chunk(l0::CmdList& L, uint32_t pos, uint32_t C, Prof* pr
   }
 }
 
-uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
-                             std::map<std::string, double>* profile, uint32_t chunk_rows) {
-  const uint32_t P = uint32_t(ids.size());
-  const uint32_t start = cur().pos;
-  const uint32_t end = start + P;
-  if (P == 0 || end > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
-  const uint32_t chunk_limit = prefill_chunk_limit(P, chunk_rows, bool(block_hook_), deterministic_, 1);
+bool MuseEngine::walks_whole(uint32_t slot, uint32_t pos, uint32_t rows, uint32_t cut_end) {
+  SlotState& st = slots_.at(slot);
+  if (cut_end == 0) cut_end = pos + rows;
+  if (st.cut_end != cut_end || st.cut_at != pos) st.cut_from = pos;
+  st.cut_end = cut_end;
+  st.cut_at = pos + rows;
+  return cut_end - st.cut_from > split_rows(tp_.world);
+}
+
+void MuseEngine::ensure_prefill_scratch(uint32_t rows) {
   if (!pf_ids_) {
     pf_ids_ = up(nullptr, size_t(kPfC) * 4);
+    pf_ctrl_ = up(nullptr, seqs_ * sizeof(Control));
     pf_h_ = up(nullptr, size_t(kPfC) * d_.hidden * 2);
     pf_xq_ = up(nullptr, size_t(kPfC) * d_.inter * 2);
     imm_.fill(pf_xq_->ptr(), 0u, size_t(kPfC) * d_.inter * 2);
@@ -1524,93 +1993,66 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
     pf_xsum_ = up(nullptr, size_t(kPfC) * (d_.inter / 256) * 4);
     imm_.fill(pf_xsum_->ptr(), 0u, size_t(kPfC) * (d_.inter / 256) * 4);
   }
-  if (!pf_w4a8_ && !pf_w_ && P > direct_rows(1)) {
+  if (!pf_w4a8_ && !pf_w_ && rows > direct_rows(1)) {
     size_t wmax = 0;
     for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
     pf_w_ = up(nullptr, wmax * 2);
-    // Unpacked bf16 copies of the linears in spare VRAM: a linear with one skips muse_dequant on every chunk.
-    // With the planner's bound (set_weight_cache_budget) the card keeps the reserve every model keeps; without one,
-    // 2.5 GiB for what is allocated later (a drafter, the verify scratch).
-    const size_t keep = weight_cache_budget_ != SIZE_MAX ? size_t(kDefaultReserveGb * 1e9) : size_t(2560) << 20;
-    const size_t total_mem = ctx_.memory_bytes();
-    size_t budget = total_mem > vram_used_ + keep ? total_mem - vram_used_ - keep : 0;
-    budget = std::min(budget, weight_cache_budget_);
-    for (Layer& ly : layers_) {
-      for (Linear& w : ly.lin) {
-        const size_t bytes = size_t(w.K) * w.N * 2;
-        if (bytes > budget) continue;
-        w.bf16_w = up(nullptr, bytes);
-        budget -= bytes;
-      }
-    }
+    place_weight_copies();
   }
-  const bool grid_on = restore_grid_on();
-  const auto t0 = std::chrono::steady_clock::now();
-  uint32_t C = 0;
-  for (uint32_t off = 0; off < P; off += C) {
-    const uint32_t c0 = start + off;
-    C = prefill_rows(c0, P - off, chunk_limit, bool(block_hook_), grid_on);
-    imm_.copy(pf_ids_->ptr(), ids.data() + off, size_t(C) * 4);
-    Control c{};
-    c.pos = c0;
-    c.n_active = C;
-    imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-    std::vector<MediaSlice> media_slices;
-    const auto& media = cur().media;
-    if (media && !media->rows.empty()) {
-      size_t total_bytes = 0;
-      for (const PromptMedia::Rows& img : media->rows) {
-        if (img.bf16.size() % d_.hidden != 0)
-          throw std::invalid_argument("muse: image feature buffer is not a multiple of hidden_size");
-        const uint32_t img_rows = uint32_t(img.bf16.size() / d_.hidden);
-        const uint32_t a = std::max(c0, img.at);
-        const uint32_t b = std::min(c0 + C, img.at + img_rows);
-        if (a < b) {
-          const size_t bytes = size_t(b - a) * d_.hidden * 2;
-          media_slices.push_back({a - c0, total_bytes, bytes});
-          total_bytes += bytes;
-        }
-      }
-      if (total_bytes > 0) {
-        if (!media_stage_ || media_stage_->size() < total_bytes)
-          media_stage_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, total_bytes);
-        size_t idx = 0;
-        for (const PromptMedia::Rows& img : media->rows) {
-          const uint32_t img_rows = uint32_t(img.bf16.size() / d_.hidden);
-          const uint32_t a = std::max(c0, img.at);
-          const uint32_t b = std::min(c0 + C, img.at + img_rows);
-          if (a < b) {
-            const MediaSlice& ms = media_slices[idx++];
-            std::memcpy(static_cast<char*>(media_stage_->ptr()) + ms.stage_off,
-                        img.bf16.data() + size_t(a - img.at) * d_.hidden, ms.bytes);
-          }
-        }
-      }
-    }
-    // The rows of this chunk projected into the DFlash 2 drafter's 2048-slot ring (prefill_tap_rows).
-    const TapRows tap = drafter_ ? prefill_tap_rows(c0, C, end, bool(block_hook_)) : TapRows{};
-    const uint32_t tap_row0 = tap.row0, tap_rows = tap.rows;
-    l0::CmdList L = l0::CmdList::regular(ctx_);
-    std::unique_ptr<Prof> prof = profile ? std::make_unique<Prof>(ctx_, 8192) : nullptr;
-    record_chunk(L, c0, C, prof.get(), media_slices, tap_row0, tap_rows);
-    L.close();
-    q_.execute(L, &fence_);
-    fence_.wait();
-    if (drafter_ && tap_rows > 0) drafter_->project_prefill(c0 + tap_row0, tap_rows);
-    if (prof)
-      for (size_t i = 0; i < prof->ev.size(); ++i) (*profile)[prof->fam[i]] += prof->ev[i].duration_us();
-    cur().pos = c0 + C;
-    cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos);
-    if (block_hook_ && cur().pos < end && runtime::prefill_hook_point(cur().pos, end, kBlock, grid_on))
-      block_hook_(cur().pos, cur().pos % kBlock == 0);
+}
+
+void MuseEngine::run_chunk(const uint32_t* ids, std::span<const PassRun> runs, uint32_t C,
+                           std::map<std::string, double>* profile) {
+  imm_.copy(pf_ids_->ptr(), ids, size_t(C) * 4);
+  std::vector<Control> c(runs.size());
+  std::vector<MediaSlice> media_slices;
+  size_t media_bytes = 0;
+  for (size_t i = 0; i < runs.size(); ++i) {
+    c[i].pos = runs[i].pos;
+    c[i].n_active = runs[i].rows;
+    for_media(slots_[runs[i].slot].media.get(), runs[i], d_.hidden, [&](uint32_t row, const void*, size_t bytes) {
+      media_slices.push_back({row, media_bytes, bytes});
+      media_bytes += bytes;
+    });
   }
-  // the last row's head: its activation row through lm_head, the cap and argmax (which leaves pos = end and the id)
+  imm_.copy(pf_ctrl_->ptr(), c.data(), c.size() * sizeof(Control));
+  if (media_bytes > 0) {
+    if (!media_stage_ || media_stage_->size() < media_bytes)
+      media_stage_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, media_bytes);
+    size_t idx = 0;
+    for (const PassRun& r : runs)
+      for_media(slots_[r.slot].media.get(), r, d_.hidden, [&](uint32_t, const void* rows, size_t bytes) {
+        std::memcpy(static_cast<char*>(media_stage_->ptr()) + media_slices[idx++].stage_off, rows, bytes);
+      });
+  }
+  l0::CmdList L = l0::CmdList::regular(ctx_);
+  std::unique_ptr<Prof> prof = profile ? std::make_unique<Prof>(ctx_, 8192) : nullptr;
+  record_chunk(L, runs, C, prof.get(), media_slices);
+  L.close();
+  for (const PassRun& r : runs)
+    slots_[r.slot].kv_dirty_pos = std::max(slots_[r.slot].kv_dirty_pos, r.pos + r.rows);
+  q_.execute(L, &fence_);
+  fence_.wait();
+  for (const PassRun& r : runs) {
+    if (r.tap_rows > 0) {   // the rows projected into the request's DFlash 2 ring
+      drafter_->select_slot(r.slot);
+      drafter_->project_prefill(r.pos + r.tap_row0, r.tap_rows, 0, r.tap_at, r.snap);
+    }
+    slots_[r.slot].pos = r.pos + r.rows;
+  }
+  if (drafter_) drafter_->select_slot(cur_slot_);
+  if (prof)
+    for (size_t i = 0; i < prof->ev.size(); ++i) (*profile)[prof->fam[i]] += prof->ev[i].duration_us();
+}
+
+// The activation row through lm_head, the cap and argmax (which leaves pos = end and the id)
+uint32_t MuseEngine::head_of_row(uint32_t row, uint32_t end) {
   Control c{};
   c.pos = end - 1;
   c.n_active = 1;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   l0::CmdList L = l0::CmdList::regular(ctx_);
-  gemv(L, head_, static_cast<char*>(pf_xq_->ptr()) + size_t(C - 1) * d_.hidden * 2, nullptr, "");
+  gemv(L, head_, static_cast<char*>(pf_xq_->ptr()) + size_t(row) * d_.hidden * 2, nullptr, "");
   l0::Kernel& hd = kernel("muse_prep_M1_W2048_R8192", "muse_head");
   hd.group_size(256);
   hd.arg_ptr(0, part_->ptr());
@@ -1630,13 +2072,96 @@ uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
   L.close();
   q_.execute(L, &fence_);
   fence_.wait();
-  if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
   cur().head_id = c.out_token[0];
   cur().pos = end;
-  cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos);
-  if (block_hook_) block_hook_(end, end % kBlock == 0);
   return cur().head_id;
+}
+
+uint32_t MuseEngine::prefill(const std::vector<uint32_t>& ids, double* seconds,
+                             std::map<std::string, double>* profile, uint32_t chunk_rows, bool one_walk,
+                             uint32_t reach, uint32_t snap) {
+  const uint32_t P = uint32_t(ids.size());
+  const uint32_t start = cur().pos;
+  const uint32_t end = start + P;
+  if (P == 0 || end > max_len_) throw std::out_of_range("muse: a prompt of " + std::to_string(P) + " ids");
+  draft_end();
+  need_pages(cur_slot_, end, start, "prefill");
+  reach = snap ? snap : std::max(end, reach);
+  if (drafter_ && leaves_rows_out(start, reach)) drafter_->empty_ring(cur_slot_);
+  const uint32_t chunk_limit = prefill_chunk_limit(P, chunk_rows, bool(block_hook_), deterministic_, 1);
+  ensure_prefill_scratch(P);
+  const bool grid_on = restore_grid_on();
+  const auto t0 = std::chrono::steady_clock::now();
+  uint32_t C = 0;
+  for (uint32_t off = 0; off < P; off += C) {
+    const uint32_t c0 = start + off;
+    C = prefill_rows(c0, P - off, chunk_limit, bool(block_hook_), grid_on);
+    const TapRows tap = drafter_ ? prefill_tap_rows(c0, C, reach, bool(block_hook_)) : TapRows{};
+    const PassRun run{cur_slot_, c0, C, 0, one_walk, tap.row0, tap.rows, 0, snap};
+    run_chunk(ids.data() + off, {&run, 1}, C, profile);
+    if (block_hook_ && cur().pos < end && runtime::prefill_hook_point(cur().pos, end, kBlock, grid_on))
+      block_hook_(cur().pos, cur().pos % kBlock == 0);
+  }
+  const uint32_t id = head_of_row(C - 1, end);
+  if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (block_hook_) block_hook_(end, end % kBlock == 0);
+  return id;
+}
+
+void MuseEngine::set_snap(const PromptRun& r) {
+  slots_.at(r.slot).snap_at = r.snap;
+  slots_[r.slot].snap_view = false;
+}
+
+void MuseEngine::snap_view(bool on) {
+  if (on && cur().snap_at == 0) throw std::logic_error("muse: snap_view: the last pass had no snapshot point inside");
+  cur().snap_view = on;
+}
+
+void MuseEngine::prefill_runs(std::span<const PromptRun> runs) {
+  pass_heads_.clear();
+  std::vector<CallRun> in;
+  for (const PromptRun& r : runs) in.push_back({r.slot, slots_.at(r.slot).pos, uint32_t(r.ids.size()), r.snap});
+  if (const std::string why = call_error(in, call_rules(seqs_, kPfC), max_len_); !why.empty())
+    throw std::invalid_argument("muse: a prompt call: " + why);
+  for (const PromptRun& r : runs) set_snap(r);
+  if (runs.size() == 1) {
+    const PromptRun& r = runs[0];
+    select_slot(r.slot);
+    const bool one_walk = walks_whole(r.slot, cur().pos, uint32_t(r.ids.size()), r.cut_end);
+    const uint32_t id = prefill({r.ids.begin(), r.ids.end()}, nullptr, nullptr, 0, one_walk, r.reach, r.snap);
+    if (r.head) pass_heads_.push_back({r.slot, 0, cur().pos, id});
+    return;
+  }
+  std::vector<uint32_t> ids;
+  std::vector<PassRun> pass;
+  std::vector<PassHead> heads;
+  uint32_t taps = 0;
+  for (const PromptRun& r : runs) {
+    const uint32_t pos = slots_.at(r.slot).pos, n = uint32_t(r.ids.size()), end = pos + n, row0 = uint32_t(ids.size());
+    const TapRows tap = drafter_ ? prefill_tap_rows(pos, n, r.drafts_from(end), false) : TapRows{};
+    pass.push_back({r.slot, pos, n, row0, walks_whole(r.slot, pos, n, r.cut_end), tap.row0, tap.rows, taps, r.snap});
+    taps += tap.rows;
+    if (r.head) heads.push_back({r.slot, row0 + n - 1, end, std::nullopt});
+    ids.insert(ids.end(), r.ids.begin(), r.ids.end());
+  }
+  for (const PassRun& r : pass) need_pages(r.slot, r.pos + r.rows, r.pos, "prefill");
+  draft_end();
+  for (const PromptRun& r : runs)
+    if (const uint32_t pos = slots_[r.slot].pos;
+        drafter_ && leaves_rows_out(pos, r.drafts_from(pos + uint32_t(r.ids.size()))))
+      drafter_->empty_ring(r.slot);
+  ensure_prefill_scratch(uint32_t(ids.size()));
+  run_chunk(ids.data(), pass, uint32_t(ids.size()), nullptr);
+  pass_heads_ = std::move(heads);
+}
+
+uint32_t MuseEngine::prefill_head(uint32_t slot) {
+  const auto h = std::ranges::find(pass_heads_, slot, &PassHead::slot);
+  if (h == pass_heads_.end()) throw std::logic_error("muse: prefill_head without an ending run");
+  select_slot(slot);
+  return h->id ? *h->id : head_of_row(h->row, h->end);
 }
 
 void MuseEngine::ensure_tp_prefill_scratch() {
@@ -1644,7 +2169,7 @@ void MuseEngine::ensure_tp_prefill_scratch() {
     try {
       for (uint32_t li = 0; li < 2; ++li) {
         PfLane& ln = pf_lanes_[li];
-        ln.ctrl = up(nullptr, sizeof(Control));
+        ln.ctrl = up(nullptr, seqs_ * sizeof(Control));
         ln.ids = up(nullptr, size_t(kPfC) * 4);
         ln.h = up(nullptr, size_t(kPfC) * d_.hidden * 2);
         ln.xq = up(nullptr, size_t(kPfC) * inter_loc() * 2);
@@ -1696,33 +2221,19 @@ void MuseEngine::ensure_tp_prefill_scratch() {
     size_t wmax = 0;
     for (const Linear& w : layers_[0].lin) wmax = std::max(wmax, size_t(w.K) * w.N);
     pf_w_ = up(nullptr, wmax * 2);
-    // With the planner's bound (set_weight_cache_budget) the card keeps the reserve every model keeps; without one,
-    // 2.5 GiB for what is allocated later (a drafter, the verify scratch).
-    const size_t keep = weight_cache_budget_ != SIZE_MAX ? size_t(kDefaultReserveGb * 1e9) : size_t(2560) << 20;
-    const size_t total_mem = ctx_.memory_bytes();
-    size_t budget = total_mem > vram_used_ + keep ? total_mem - vram_used_ - keep : 0;
-    budget = std::min(budget, weight_cache_budget_);
-    for (Layer& ly : layers_) {
-      for (Linear& w : ly.lin) {
-        const size_t bytes = size_t(w.K) * w.N * 2;
-        if (bytes > budget) continue;
-        w.bf16_w = up(nullptr, bytes);
-        budget -= bytes;
-      }
-    }
+    place_weight_copies();
   }
 }
 
-void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint32_t unit_idx, uint32_t pos, uint32_t C,
-                                         const void* ids_src, const void* ctrl_src,
-                                         const std::vector<MediaSlice>& media_slices, uint32_t tap_row0,
-                                         uint32_t tap_rows, Prof* prof) {
+void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint32_t unit_idx,
+                                         std::span<const PassRun> runs, uint32_t C, const void* ids_src,
+                                         const void* ctrl_src, const std::vector<MediaSlice>& media_slices, Prof* prof) {
   PfLane& ln = pf_lanes_[lane_idx];
   auto launch = [&](l0::Kernel& k, const std::string& fam, uint32_t gx, uint32_t gy, uint32_t gz = 1) {
     L.launch(k, gx, gy, gz, prof ? prof->next(fam) : nullptr);
   };
   const std::string prep_s = "muse_prep_M4096_W2048_R8192_TP";
-  const std::string prep_g = "muse_prep_M4096_W0_TP";
+  const std::string prep_g = kernels::kv_paged("muse_prep_M4096_W0_TP");
   const std::string prep_i8 = "muse_prep_M4096_I8_TP";
   const uint32_t H = d_.hidden, Mp = (C + 255) / 256 * 256, Mp128 = (C + 127) / 128 * 128, Mp64 = (C + 63) / 64 * 64;
   const bool direct_fq4 = C <= direct_rows(2) && !pf_w4a8_;
@@ -1766,8 +2277,9 @@ void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint
       launch(gm, "gemm " + name, Mp_i8 / 128, w.N / 256);
       return;
     }
-    void* w_ptr = w.bf16_w ? w.bf16_w->ptr() : pf_w_->ptr();
-    if (!w.bf16_w || !w.bf16_ready) {
+    void* const copy = weight_copy(w);
+    void* const w_ptr = copy ? copy : pf_w_->ptr();
+    if (!copy || !w.bf16_ready) {
       l0::Kernel& dq = kernel(prep_s, "muse_dequant");
       dq.group_size(256);
       dq.arg_ptr(0, w.codes->ptr());
@@ -1777,7 +2289,7 @@ void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint
       dq.arg(4, w.K);
       dq.arg(5, w.N);
       launch(dq, "dequant " + name, w.N / 256, w.K / 8);
-      if (w.bf16_w) w.bf16_ready = true;
+      w.bf16_ready = copy != nullptr;
     }
     l0::Kernel& gm = kernel("pf_gemm_T0_B16_RG8", "pf_gemm");
     gm.group_size(512);
@@ -1821,89 +2333,106 @@ void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint
     const bool sl = d_.is_sliding(l);
     const uint32_t one = 1;
     linear(ly.lin[0], H, "q|k|v|g");
-    void* k_ptr = slot_k(l, cur_slot_);
-    void* v_ptr = slot_v(l, cur_slot_);
-    const uint32_t depth = pos + C;
+    // Each request's rows of the pass: their rotary positions, cache rows and gates, then its attention.
+    const auto row = [](void* p, uint32_t r, size_t n) { return static_cast<char*>(p) + size_t(r) * n * 2u; };
+    const auto kv_of = [&](const PassRun& r) {
+      return sl ? std::pair{ring_k(l, r.slot), ring_v(l, r.slot)} : std::pair<void*, void*>{ly.k->ptr(), ly.v->ptr()};
+    };
     const uint32_t heads_all = 2 * q_heads_loc() + 2 * kv_heads_loc();
-    if (use_w4a8 && sl) {
-      l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
-      ap.group_size(128);
-      ap.arg_ptr(0, ln.ctrl->ptr());
-      ap.arg_ptr(1, ln.part->ptr());
-      ap.arg_ptr(2, rope_->ptr());
-      ap.arg_ptr(3, ln.q->ptr());
-      ap.arg_ptr(4, k_ptr);
-      ap.arg_ptr(5, v_ptr);
-      ap.arg_ptr(6, ln.g->ptr());
-      launch(ap, "attn prep", (heads_all + 3u) / 4u, C);
-    } else {
-      l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
-      ap.group_size(128);
-      ap.arg_ptr(0, ln.ctrl->ptr());
-      ap.arg_ptr(1, ln.part->ptr());
-      ap.arg(2, one);
-      ap.arg_ptr(3, sl ? rope_->ptr() : slot_kv_so(l, cur_slot_));
-      ap.arg_ptr(4, ln.q->ptr());
-      ap.arg_ptr(5, k_ptr);
-      ap.arg_ptr(6, v_ptr);
-      ap.arg_ptr(7, ln.g->ptr());
-      launch(ap, "attn prep", heads_all, C);
+    for (size_t i = 0; i < runs.size(); ++i) {
+      const PassRun& r = runs[i];
+      const auto [k_ptr, v_ptr] = kv_of(r);
+      const void* ctrl = ln.ctrl->as<Control>() + i;
+      void* const part = row(ln.part->ptr(), r.row0, qkvg_n_loc());
+      void* const q = row(ln.q->ptr(), r.row0, q_n_loc());
+      void* const g = row(ln.g->ptr(), r.row0, q_n_loc());
+      if (use_w4a8 && sl) {
+        l0::Kernel& ap = kernel(prep_i8, "muse_attn_prep_sl");
+        ap.group_size(128);
+        ap.arg_ptr(0, ctrl);
+        ap.arg_ptr(1, part);
+        ap.arg_ptr(2, rope_->ptr());
+        ap.arg_ptr(3, q);
+        ap.arg_ptr(4, k_ptr);
+        ap.arg_ptr(5, v_ptr);
+        ap.arg_ptr(6, g);
+        launch(ap, "attn prep", (heads_all + 3u) / 4u, r.rows);
+      } else {
+        l0::Kernel& ap = kernel(sl ? prep_s : prep_g, "muse_attn_prep");
+        ap.group_size(128);
+        ap.arg_ptr(0, ctrl);
+        ap.arg_ptr(1, part);
+        ap.arg(2, one);
+        ap.arg_ptr(3, sl ? rope_->ptr() : ly.kv_so->ptr());
+        ap.arg_ptr(4, q);
+        ap.arg_ptr(5, k_ptr);
+        ap.arg_ptr(6, v_ptr);
+        ap.arg_ptr(7, g);
+        if (!sl) ap.arg_ptr(8, slot_pages_ptr(r.slot));
+        launch(ap, "attn prep", heads_all, r.rows);
+      }
     }
-    if (!sl) {
-      l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
-      wd.group_size(256);
-      wd.arg_ptr(0, k_ptr);
-      wd.arg_ptr(1, v_ptr);
-      wd.arg_ptr(2, slot_kv_so(l, cur_slot_));
-      wd.arg_ptr(3, pf_wk_->ptr());
-      wd.arg_ptr(4, pf_wv_->ptr());
-      wd.arg(5, depth);
-      launch(wd, "kv widen", (depth + 15) / 16, kv_heads_loc(), 1);
-    }
-    // The split global attention as record_chunk's: l0-int8 without --deterministic only.
-    if (!sl && pf_w4a8_ && !deterministic_ && C <= split_rows(2) && depth >= 4096u) {
-      const uint32_t nsp_tgt = std::clamp((512u / kv_heads_loc()) / std::max(C, 1u), 2u, 16u);
-      const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
-      const uint32_t nsp = (depth + span - 1u) / span;
-      const size_t op_bytes = size_t(nsp) * C * q_n_loc() * 4;
-      const size_t ml_off = (op_bytes + 255u) & ~size_t(255u);
-      void* op_ptr = ln.part->ptr();
-      void* ml_ptr = static_cast<char*>(ln.part->ptr()) + ml_off;
-      l0::Kernel& fa = kernel(flash_g_split, "muse_pf_flash_attn");
-      fa.group_size(64);
-      fa.arg_ptr(0, ln.q->ptr());
-      fa.arg_ptr(1, pf_wk_->ptr());
-      fa.arg_ptr(2, pf_wv_->ptr());
-      fa.arg_ptr(3, op_ptr);
-      fa.arg_ptr(4, ml_ptr);
-      fa.arg(5, pos);
-      fa.arg(6, C);
-      fa.arg(7, span);
-      launch(fa, "flash global", (C + 1) / 2, kv_heads_loc(), nsp);
-      l0::Kernel& mg = kernel(flash_g_split, "muse_pf_attn_merge");
-      mg.group_size(d_.head_dim);
-      mg.arg_ptr(0, op_ptr);
-      mg.arg_ptr(1, ml_ptr);
-      mg.arg_ptr(2, ln.attn->ptr());
-      mg.arg(3, pos);
-      mg.arg(4, C);
-      mg.arg(5, nsp);
-      mg.arg(6, span);
-      launch(mg, "flash global", q_heads_loc(), C, 1);
-    } else {
-      // At KV_HEADS=1, 512 rows / 2 = 256 WGs = 1 exact full GPU wave for L2 lockstep.
-      const uint32_t sub_rows = sl ? C : 512u;
-      for (uint32_t r0 = 0; r0 < C; r0 += sub_rows) {
-        const uint32_t rc = std::min(sub_rows, C - r0);
-        l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+    for (const PassRun& r : runs) {
+      const auto [k_ptr, v_ptr] = kv_of(r);
+      const uint32_t depth = r.pos + r.rows;
+      if (!sl) {
+        // One-pass widen of the request's packed 4-bit K/V [0, depth) of this global layer into reusable bf16 scratch.
+        l0::Kernel& wd = kernel(prep_g, "muse_kv_widen");
+        wd.group_size(256);
+        wd.arg_ptr(0, k_ptr);
+        wd.arg_ptr(1, v_ptr);
+        wd.arg_ptr(2, ly.kv_so->ptr());
+        wd.arg_ptr(3, pf_wk_->ptr());
+        wd.arg_ptr(4, pf_wv_->ptr());
+        wd.arg(5, depth);
+        wd.arg_ptr(6, slot_pages_ptr(r.slot));
+        launch(wd, "kv widen", (depth + 15) / 16, kv_heads_loc(), 1);
+      }
+      // The split global attention as record_chunk's: l0-int8 without --deterministic only.
+      if (!sl && pf_w4a8_ && !deterministic_ && !r.one_walk && r.rows <= split_rows(2) && depth >= 4096u) {
+        const uint32_t nsp_tgt = std::clamp((512u / kv_heads_loc()) / std::max(r.rows, 1u), 2u, 16u);
+        const uint32_t span = ((depth + nsp_tgt - 1u) / nsp_tgt + 63u) / 64u * 64u;
+        const uint32_t nsp = (depth + span - 1u) / span;
+        const size_t op_bytes = size_t(nsp) * r.rows * q_n_loc() * 4;
+        const size_t ml_off = (op_bytes + 255u) & ~size_t(255u);
+        void* op_ptr = ln.part->ptr();
+        void* ml_ptr = static_cast<char*>(ln.part->ptr()) + ml_off;
+        l0::Kernel& fa = kernel(flash_g_split, "muse_pf_flash_attn");
         fa.group_size(64);
-        fa.arg_ptr(0, static_cast<char*>(ln.q->ptr()) + size_t(r0) * q_n_loc() * 2u);
-        fa.arg_ptr(1, sl ? k_ptr : pf_wk_->ptr());
-        fa.arg_ptr(2, sl ? v_ptr : pf_wv_->ptr());
-        fa.arg_ptr(3, static_cast<char*>(ln.attn->ptr()) + size_t(r0) * q_n_loc() * 2u);
-        fa.arg(4, pos + r0);
-        fa.arg(5, rc);
-        launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, kv_heads_loc(), 1);
+        fa.arg_ptr(0, row(ln.q->ptr(), r.row0, q_n_loc()));
+        fa.arg_ptr(1, pf_wk_->ptr());
+        fa.arg_ptr(2, pf_wv_->ptr());
+        fa.arg_ptr(3, op_ptr);
+        fa.arg_ptr(4, ml_ptr);
+        fa.arg(5, r.pos);
+        fa.arg(6, r.rows);
+        fa.arg(7, span);
+        launch(fa, "flash global", (r.rows + 1) / 2, kv_heads_loc(), nsp);
+        l0::Kernel& mg = kernel(flash_g_split, "muse_pf_attn_merge");
+        mg.group_size(d_.head_dim);
+        mg.arg_ptr(0, op_ptr);
+        mg.arg_ptr(1, ml_ptr);
+        mg.arg_ptr(2, row(ln.attn->ptr(), r.row0, q_n_loc()));
+        mg.arg(3, r.pos);
+        mg.arg(4, r.rows);
+        mg.arg(5, nsp);
+        mg.arg(6, span);
+        launch(mg, "flash global", q_heads_loc(), r.rows, 1);
+      } else {
+        // At KV_HEADS=1, 512 rows / 2 = 256 WGs = 1 exact full GPU wave for L2 lockstep.
+        const uint32_t sub_rows = sl ? r.rows : 512u;
+        for (uint32_t r0 = 0; r0 < r.rows; r0 += sub_rows) {
+          const uint32_t rc = std::min(sub_rows, r.rows - r0);
+          l0::Kernel& fa = kernel(sl ? flash_s : flash_g, "muse_pf_flash_attn");
+          fa.group_size(64);
+          fa.arg_ptr(0, row(ln.q->ptr(), r.row0 + r0, q_n_loc()));
+          fa.arg_ptr(1, sl ? k_ptr : pf_wk_->ptr());
+          fa.arg_ptr(2, sl ? v_ptr : pf_wv_->ptr());
+          fa.arg_ptr(3, row(ln.attn->ptr(), r.row0 + r0, q_n_loc()));
+          fa.arg(4, r.pos + r0);
+          fa.arg(5, rc);
+          launch(fa, sl ? "flash sliding" : "flash global", (rc + 1) / 2, kv_heads_loc(), 1);
+        }
       }
     }
     l0::Kernel& gq = kernel(use_w4a8 ? prep_i8 : prep_s, "muse_gate_q_tab");
@@ -1923,18 +2452,21 @@ void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint
     linear(ly.lin[1], q_n_loc(), "o_proj");
   };
   auto maybe_tap = [&](uint32_t l) {
-    if (!drafter_ || tap_rows == 0) return;
+    if (!drafter_) return;
     const auto& tl = drafter_->desc().taps;
     for (uint32_t ti = 0; ti < tl.size(); ++ti) {
       if (tl[ti] == l) {
-        l0::Kernel& tc = kernel("muse_df_embed", "muse_df_tap_copy");
-        tc.group_size(256);
-        tc.arg_ptr(0, static_cast<const char*>(ln.h->ptr()) + size_t(tap_row0) * H * 2);
-        tc.arg_ptr(1, drafter_->pf_taps_ptr(lane_idx));
-        tc.arg(2, ti);
-        tc.arg(3, uint32_t(tl.size()));
-        tc.arg(4, 0u);
-        launch(tc, "dflash tap", (H + 255u) / 256u, tap_rows);
+        for (const PassRun& r : runs) {
+          if (r.tap_rows == 0) continue;
+          l0::Kernel& tc = kernel("muse_df_embed", "muse_df_tap_copy");
+          tc.group_size(256);
+          tc.arg_ptr(0, static_cast<const char*>(ln.h->ptr()) + size_t(r.row0 + r.tap_row0) * H * 2);
+          tc.arg_ptr(1, drafter_->pf_taps_ptr(lane_idx, r.tap_at));
+          tc.arg(2, ti);
+          tc.arg(3, uint32_t(tl.size()));
+          tc.arg(4, 0u);
+          launch(tc, "dflash tap", (H + 255u) / 256u, r.tap_rows);
+        }
         break;
       }
     }
@@ -1942,7 +2474,7 @@ void* MuseEngine::record_tp_prefill_unit(l0::CmdList& L, uint32_t lane_idx, uint
 
   if (unit_idx == 0) {
     L.copy(ln.ids->ptr(), ids_src, size_t(C) * 4);
-    L.copy(ln.ctrl->ptr(), ctrl_src, sizeof(Control));
+    L.copy(ln.ctrl->ptr(), ctrl_src, runs.size() * sizeof(Control));
     l0::Kernel& emb = kernel(prep_s, "muse_embed");
     emb.group_size(512);
     emb.arg_ptr(0, ln.ids->ptr());
@@ -2031,24 +2563,55 @@ void MuseEngine::record_tp_prefill_head(l0::CmdList& L, uint32_t lane_idx, uint3
 }
 
 void MuseEngine::reset() {
+  draft_end();
+  settle_moves();
   Control c{};
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
   const size_t ring_bytes = size_t(kRing) * kv_n_loc() * 2;
-  const uint32_t g_rows = std::min(cur().kv_dirty_pos, max_len_);
-  for (uint32_t l = 0; l < d_.layers; ++l) {
+  l0::CmdList zero = l0::CmdList::immediate_async(ctx_);
+  for (uint32_t l = 0; l < d_.layers; ++l)
     if (d_.is_sliding(l)) {
-      imm_.fill(slot_k(l, cur_slot_), 0u, ring_bytes);
-      imm_.fill(slot_v(l, cur_slot_), 0u, ring_bytes);
-    } else if (g_rows > 0) {
-      imm_.fill(slot_k(l, cur_slot_), 0u, size_t(g_rows) * kv_heads_loc() * 16 * 4);
-      imm_.fill(slot_v(l, cur_slot_), 0u, size_t(g_rows) * kv_heads_loc() * 16 * 4);
-      imm_.fill(slot_kv_so(l, cur_slot_), 0u, size_t(g_rows) * kv_heads_loc() * 8 * 4);
+      zero.fill(ring_k(l, cur_slot_), 0u, ring_bytes);
+      zero.fill(ring_v(l, cur_slot_), 0u, ring_bytes);
     }
+  give_back(0);
+  zero.host_synchronize();
+  while (seqs_ == 1 && give_back_pages()) {
   }
   cur().pos = 0;
   cur().kv_dirty_pos = 0;
   cur().spec_verified_n = 0;
+  cur().cut_end = 0;
   if (drafter_) drafter_->reset();
+}
+
+void MuseEngine::keep_pages(uint32_t upto) {
+  draft_end();
+  settle_moves();
+  give_back(kv_pages(upto));
+}
+
+// The pages go back to the pool, the rows the request wrote zeroed on each that no other request holds.
+void MuseEngine::give_back(uint32_t keep) {
+  const uint32_t held = pages_held(cur_slot_);
+  if (keep >= held) return;
+  const uint32_t written = uint32_t(std::min<uint64_t>(cur().kv_dirty_pos, uint64_t(held) * kKvPage));
+  std::vector<std::pair<size_t, size_t>> freed;   // runs of the pool's rows: the first, how many
+  for (const KvPool::Zero& z : pool_.release(cur_slot_, written, keep)) {
+    const size_t row = size_t(z.page) * kKvPage;
+    if (!freed.empty() && freed.back().first + freed.back().second == row) freed.back().second += z.rows;
+    else freed.push_back({row, z.rows});
+  }
+  cur().kv_dirty_pos = std::min(written, keep * kKvPage);
+  write_table(cur_slot_, keep, held - keep);
+  l0::CmdList zero = l0::CmdList::immediate_async(ctx_);
+  for (uint32_t l = 0; l < d_.layers; ++l) {
+    if (d_.is_sliding(l)) continue;
+    for (const GlobalTensor& t : global_kv(l))
+      for (const auto& [row, rows] : freed)
+        zero.fill(static_cast<uint8_t*>(t.base) + row * t.row_bytes, 0u, rows * t.row_bytes);
+  }
+  zero.host_synchronize();
 }
 
 size_t MuseEngine::rings_state_bytes() const {
@@ -2064,6 +2627,7 @@ size_t MuseEngine::kv_bytes(uint32_t positions) const {
 }
 
 void MuseEngine::save_rings(void* host, uint32_t pos, l0::CmdList* copy_list) {
+  settle_moves();
   l0::CmdList& cl = copy_list ? *copy_list : imm_;
   auto* dst = static_cast<uint8_t*>(host);
   const size_t row_bytes = size_t(kv_n_loc()) * 2;
@@ -2073,7 +2637,7 @@ void MuseEngine::save_rings(void* host, uint32_t pos, l0::CmdList* copy_list) {
   const size_t pad_bytes = size_t(kRingKeep - keep) * row_bytes;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (!d_.is_sliding(l)) continue;
-    for (const void* buf : {slot_k(l, cur_slot_), slot_v(l, cur_slot_)}) {
+    for (const void* buf : {ring_k(l, cur_slot_), ring_v(l, cur_slot_)}) {
       if (keep > 0) {   // a context shorter than the window leaves the bytes before its rows: load_rings skips them
         const uint32_t s0 = p0 % kRing;
         const uint32_t first = std::min(keep, kRing - s0);
@@ -2088,6 +2652,7 @@ void MuseEngine::save_rings(void* host, uint32_t pos, l0::CmdList* copy_list) {
 }
 
 void MuseEngine::load_rings(const void* host, uint32_t pos, l0::CmdList* copy_list) {
+  settle_moves();
   if (pos > max_len_) throw std::out_of_range("muse: load_state pos past max_len");
   l0::CmdList& cl = copy_list ? *copy_list : imm_;
   const auto* src = static_cast<const uint8_t*>(host);
@@ -2099,7 +2664,7 @@ void MuseEngine::load_rings(const void* host, uint32_t pos, l0::CmdList* copy_li
   const size_t pad_bytes = size_t(kRingKeep - keep) * row_bytes;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (!d_.is_sliding(l)) continue;
-    for (void* buf : {slot_k(l, cur_slot_), slot_v(l, cur_slot_)}) {
+    for (void* buf : {ring_k(l, cur_slot_), ring_v(l, cur_slot_)}) {
       cl.fill(buf, 0u, ring_bytes);
       if (keep > 0) {
         const uint32_t s0 = p0 % kRing;
@@ -2115,59 +2680,76 @@ void MuseEngine::load_rings(const void* host, uint32_t pos, l0::CmdList* copy_li
 }
 
 void MuseEngine::save_global_kv(uint32_t begin, uint32_t end, void* host, l0::CmdList* copy_list) {
+  settle_moves();
   if (begin > end || end > max_len_) throw std::out_of_range("muse: save_kv range out of bounds");
   const uint32_t count = end - begin;
   if (count == 0) return;
   l0::CmdList& cl = copy_list ? *copy_list : imm_;
   auto* dst = static_cast<uint8_t*>(host);
-  const size_t k_row = size_t(kv_heads_loc()) * 16 * 4;
-  const size_t so_row = size_t(kv_heads_loc()) * 8 * 4;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (d_.is_sliding(l)) continue;
-    cl.copy(dst, static_cast<const uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
-    dst += size_t(count) * k_row;
-    cl.copy(dst, static_cast<const uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, size_t(count) * k_row);
-    dst += size_t(count) * k_row;
-    cl.copy(dst, static_cast<const uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row,
-            size_t(count) * so_row);
-    dst += size_t(count) * so_row;
+    for (const GlobalTensor& t : global_kv(l)) {
+      for_runs(cur_slot_, begin, end, [&](uint32_t off, size_t row, uint32_t n) {
+        cl.copy(dst + off * t.row_bytes, static_cast<const uint8_t*>(t.base) + row * t.row_bytes, n * t.row_bytes);
+      });
+      dst += count * t.row_bytes;
+    }
   }
 }
 
 void MuseEngine::load_global_kv(uint32_t begin, uint32_t end, const void* host, l0::CmdList* copy_list) {
+  settle_moves();
   if (begin > end || end > max_len_) throw std::out_of_range("muse: load_kv range out of bounds");
   const uint32_t count = end - begin;
   if (count == 0) return;
   l0::CmdList& cl = copy_list ? *copy_list : imm_;
+  need_pages(cur_slot_, end, begin, "load_kv");   // a shared page the restore writes becomes the request's own
   const auto* src = static_cast<const uint8_t*>(host);
-  const size_t k_row = size_t(kv_heads_loc()) * 16 * 4;
-  const size_t so_row = size_t(kv_heads_loc()) * 8 * 4;
   for (uint32_t l = 0; l < d_.layers; ++l) {
     if (d_.is_sliding(l)) continue;
-    cl.copy(static_cast<uint8_t*>(slot_k(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
-    src += size_t(count) * k_row;
-    cl.copy(static_cast<uint8_t*>(slot_v(l, cur_slot_)) + size_t(begin) * k_row, src, size_t(count) * k_row);
-    src += size_t(count) * k_row;
-    cl.copy(static_cast<uint8_t*>(slot_kv_so(l, cur_slot_)) + size_t(begin) * so_row, src, size_t(count) * so_row);
-    src += size_t(count) * so_row;
+    for (const GlobalTensor& t : global_kv(l)) {
+      for_runs(cur_slot_, begin, end, [&](uint32_t off, size_t row, uint32_t n) {
+        cl.copy(static_cast<uint8_t*>(t.base) + row * t.row_bytes, src + off * t.row_bytes, n * t.row_bytes);
+      });
+      src += count * t.row_bytes;
+    }
   }
   cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, end);
 }
 
 void MuseEngine::snap_beside_wait() {
   if (snap_copy_) snap_copy_->host_synchronize();
+  if (snap_rows_) snap_rows_->host_synchronize();
+}
+
+void MuseEngine::snap_state_wait() {
+  if (snap_copy_) snap_copy_->host_synchronize();
+}
+
+bool MuseEngine::snap_beside_done() {
+  return (!snap_copy_ || snap_copy_->host_synchronize(0)) && (!snap_rows_ || snap_rows_->host_synchronize(0));
+}
+
+l0::CmdList* MuseEngine::load_list() {
+  if (!load_) load_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(ctx_));
+  return load_.get();
 }
 
 void MuseEngine::save_state(void* host) {
+  draft_end();
   if (snap_beside_ && !snap_copy_) snap_copy_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
   l0::CmdList* const list = snap_beside_ ? snap_copy_.get() : nullptr;
-  save_rings(host, cur().pos, list);
-  if (drafter_) drafter_->save_ring(static_cast<uint8_t*>(host) + rings_state_bytes(), list);
+  // the sliding rings hold kRing positions: a window before a snapshot point is still there after the rows behind it
+  const uint32_t snap = cur().snap_view ? cur().snap_at : 0;
+  save_rings(host, snap ? snap : cur().pos, list);
+  if (drafter_) drafter_->save_ring(static_cast<uint8_t*>(host) + rings_state_bytes(), list, snap);
 }
 
 void MuseEngine::load_state(const void* host, uint32_t pos) {
-  load_rings(host, pos);
-  if (drafter_) drafter_->load_ring(static_cast<const uint8_t*>(host) + rings_state_bytes());
+  draft_end();
+  load_rings(host, pos, load_list());   // some 160 small copies and fills, waited for once
+  if (drafter_) drafter_->load_ring(static_cast<const uint8_t*>(host) + rings_state_bytes(), load_list());
+  load_list()->host_synchronize();
   Control c{};
   c.pos = pos;
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
@@ -2177,11 +2759,16 @@ void MuseEngine::load_state(const void* host, uint32_t pos) {
 }
 
 void MuseEngine::save_kv(uint32_t begin, uint32_t end, void* host) {
-  if (snap_beside_ && !snap_copy_) snap_copy_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
-  save_global_kv(begin, end, host, snap_beside_ ? snap_copy_.get() : nullptr);
+  draft_end();   // a kept tree path's rows move into the pages as the draft behind its step starts
+  if (snap_beside_ && !snap_rows_) snap_rows_ = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(ctx_));
+  save_global_kv(begin, end, host, snap_beside_ ? snap_rows_.get() : nullptr);
 }
 
-void MuseEngine::load_kv(uint32_t begin, uint32_t end, const void* host) { load_global_kv(begin, end, host); }
+void MuseEngine::load_kv(uint32_t begin, uint32_t end, const void* host) {
+  draft_end();
+  load_global_kv(begin, end, host, load_list());
+  load_list()->host_synchronize();
+}
 
 void MuseEngine::read_linear_device(uint32_t layer, model::MuseLinearId id, std::vector<uint32_t>& codes,
                                     std::vector<uint16_t>& scale, std::vector<uint16_t>& offset) {
@@ -2205,6 +2792,7 @@ void MuseEngine::read_embed_device(std::vector<uint8_t>& codes, std::vector<uint
 }
 
 void MuseEngine::read_persistent_state(std::vector<uint8_t>& out) {
+  settle_moves();
   const size_t sb = state_bytes();
   const size_t kb = kv_bytes(cur().pos);
   out.resize(sizeof(Control) + sb + kb);
@@ -2231,6 +2819,7 @@ void MuseEngine::poison_scratch() {
 
 uint32_t MuseEngine::step(uint32_t id, uint32_t pos) {
   if (pos >= max_len_) throw std::out_of_range("muse: position " + std::to_string(pos) + " past max_len");
+  need_pages(cur_slot_, pos + 1, pos, "step");
   Control c{};
   c.pos = pos;
   c.n_active = 1;
@@ -2238,13 +2827,12 @@ uint32_t MuseEngine::step(uint32_t id, uint32_t pos) {
   if (seqs_ > 1) {
     c.deep_cur[0] = pos;
     c.deep_cur[16] = cur_slot_;
-    c.deep_cur[32] = max_len_;
+    c.deep_cur[32] = kv_stride();
   }
   imm_.copy(ctrl_->ptr(), &c, sizeof(Control));
-  q_.execute(tap_list_ ? *tap_list_ : list_, &fence_);
-  fence_.wait();
+  execute(tap_list_ ? *tap_list_ : list_, 1);
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
-  if (drafter_) drafter_->project_commit(pos, 1);
+  if (drafter_) drafter_->commit({{cur_slot_, pos, 1, 0}});
   cur().head_id = c.out_token[0];
   cur().pos = pos + 1;
   cur().kv_dirty_pos = std::max(cur().kv_dirty_pos, cur().pos);
@@ -2255,6 +2843,7 @@ std::vector<uint32_t> MuseEngine::generate(uint32_t n, double* seconds) {
   Control c{};
   imm_.copy(&c, ctrl_->ptr(), sizeof(Control));
   if (c.pos + n > max_len_) throw std::out_of_range("muse: generating past max_len");
+  need_pages(cur_slot_, c.pos + n, c.pos, "generate");
   std::vector<uint32_t> out;
   const auto t0 = std::chrono::steady_clock::now();
   for (uint32_t i = 0; i < n; ++i) {
@@ -2297,6 +2886,7 @@ void MuseEngine::read_logits_local(std::span<float> dst) {
 namespace runtime::muse {
 
 void MuseEngine::profile_step(std::map<std::string, double>& profile) {
+  need_pages(cur_slot_, cur().pos + 1, cur().pos, "profile_step");
   l0::CmdList L = l0::CmdList::regular(ctx_);
   Prof prof(ctx_);
   record(L, &prof);

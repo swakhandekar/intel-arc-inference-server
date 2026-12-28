@@ -31,6 +31,7 @@
 #include "check.h"
 #include "server/anthropic.h"
 #include "server/chat_qwen4.h"
+#include "server/engine_slots.h"
 #include "server/grammar.h"
 #include "server/mock.h"
 #include "server/openai.h"
@@ -567,7 +568,8 @@ void case_served() {
   options.served_model = "m";
   options.eos_ids = {248046};
   options.chat_format = server::ChatFormat{server::ChatFormat::Kind::Qwen4};   // its renderer parses arguments itself
-  server::Server server({tok, tmpl, engine}, options);
+  EngineSlots server_slots(engine);
+  server::Server server({tok, tmpl, engine}, options, &server_slots);
   CHECK(server.start());
   httplib::Client client("127.0.0.1", server.bound_port());
   const auto refused = [&](const char* path, const std::string& body, const std::string& part) {

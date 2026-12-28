@@ -76,8 +76,8 @@ docker build --target runtime --build-arg B70_OCLOC_DEVICE=cri -t b70-serve:cri 
 
 Two cards need peer access: each card reads and writes the other's memory over PCIe without a copy through host memory.
 It needs Linux 7.4 or newer and both cards under one PCIe root complex. When two visible cards cannot reach each other's
-memory in both directions, the engine refuses to start and advises running on one with `ZE_AFFINITY_MASK=0`. Four cards
-run as two such pairs, and the engine picks the pairing with the fastest links.
+memory in both directions, the engine runs on one of them and says so at startup, and `--parallel tp` is refused. Four
+cards run as two such pairs, and the engine picks the pairing with the fastest links.
 
 Tensor parallel (`--parallel tp`, every layer split across two cards) exchanges partial results over this link in every
 layer, so PCIe bandwidth sets part of its speed.

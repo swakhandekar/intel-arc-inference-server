@@ -5,9 +5,11 @@
 // Pinned: the per-slot rows (KV a position with the head's layer, the state a slot) exactly, and every layout
 // total quoted to their printed precision (0.01 GB; "~" ones to 0.1 GB); the largest batch that
 // fits Qwen3.8 with MTP.
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 #include "check.h"
@@ -15,6 +17,7 @@
 #include "kernels/batch_kernels.h"
 #include "model/model_desc.h"
 #include "runtime/batch_rows.h"
+#include "runtime/draft_tree.h"
 #include "runtime/memory_plan.h"
 
 namespace {
@@ -172,10 +175,60 @@ void check_memory() {
   CHECK_EQ(runtime::largest_batch(q, 4, 131072, 32768, true, KvCache::Int8, kQwenInt8Weights, kMtpWeights, kBudget), 4u);
   std::printf("largest batch (1 x 131072 + short 32768, int8 KV, one card): Qwen3.8 MTP 4\n");
 }
+// A list of draft trees, for every model: a row's position is its depth's and its place in the caches its index's; rows
+// past the list's last one are valid anchors (depth and index 0: a kernel may read all of them); and the commit list finds
+// the kept path's last row in its request's first one.
+void check_trees() {
+  BatchLayout lay;
+  lay.slots = {{8192}, {8192}, {8192}};
+  const std::vector<std::vector<uint8_t>> parents = {
+      {0, 0, 1, 2, 1, 0, 5, 6, 7, 5, 8, 10}, {0}, {0, 0, 1}};   // a tree beside a request without drafts and a chain
+  const uint32_t pos[] = {2040, 7, 300};
+  std::array<runtime::TreeRow, 32> trees;
+  std::memset(trees.data(), 0xAA, sizeof(trees));
+  runtime::RowRuns runs;
+  uint32_t M = 0;
+  for (uint32_t s = 0; s < parents.size(); ++s) {
+    runtime::tree_rows(parents[s], &trees[M]);
+    RowRun r;
+    r.slot = r.src = s;
+    r.pos = pos[s];
+    r.rows = uint32_t(parents[s].size());
+    r.dst.assign(r.rows, s);
+    r.tree = {&trees[M], r.rows};
+    runs.push_back(r);
+    M += r.rows;
+  }
+  runtime::tree_pad(trees.data(), M, uint32_t(trees.size()));
+  for (uint32_t r = M; r < trees.size(); ++r) CHECK(trees[r].depth == 0 && trees[r].index == 0 && trees[r].path[0] == 0);
+  const runtime::RowTable t = runtime::make_rows(lay, runs, /*deferred=*/true);
+  CHECK_EQ(t.size(), size_t(M));
+  runtime::BatchRowTable table{};
+  uint32_t row = 0;
+  for (uint32_t s = 0; s < parents.size(); ++s) {
+    const uint32_t row0 = row;
+    std::vector<uint32_t> depth(parents[s].size(), 0);
+    for (uint32_t i = 0; i < depth.size(); ++i, ++row) {
+      if (i > 0) depth[i] = depth[parents[s][i]] + 1;
+      CHECK_EQ(t[row].pos, pos[s] + depth[i]);
+      CHECK_EQ(t[row].kv_base + t[row].pos, lay.kv_base(s) + pos[s] + i);
+      table.row[row] = t[row];
+    }
+    for (uint32_t kept = 0; kept < depth.size(); ++kept) {   // the path that ends at each row
+      std::vector<uint8_t> path{uint8_t(kept)};
+      while (path.front() != 0) path.insert(path.begin(), parents[s][path.front()]);
+      CHECK_EQ(uint32_t(path.size()), depth[kept] + 1);
+      runtime::mark_kept(table, row0, path);
+      CHECK_EQ(table.row[row0].src, kept);
+      for (uint32_t i = 1; i < depth.size(); ++i) CHECK_EQ(table.row[row0 + i].src, s);
+    }
+  }
+}
 }  // namespace
 
 int main() {
   check_device_layout();
+  check_trees();
   check_rules();
   check_pool_layout();
   check_memory();

@@ -26,6 +26,11 @@
 // int8 activation, so they are compared after both; a global layer's gated bf16 output and its maxima are compared
 // as well. Rows past the active count must not be written (sliding) or must be zero (global).
 //
+// A global layer's cache is read flat and through the KV pool's page table (page_map: pages in shuffled order, two
+// slots' interleaved, slots up to the 16th at 1,048,576 positions each), in builds of 128 and of 256 registers a
+// thread. Every build is held to the same words, and its partial results to the shipped flat build's, byte for byte.
+// Rows end right before, on and after a page's edge, at depths where a block starts in one page and ends in the next.
+//
 // Last, random dense caches against a double softmax, within a bound from the kernels' operations (dense_check).
 #include <algorithm>
 #include <cmath>
@@ -51,7 +56,7 @@ struct Shape {
   const char* tag;          // in the attention binaries' names
   const char* tp;           // suffix of the muse_prep binaries
 };
-constexpr Shape kShapes[] = {{32, 2, 256, "Q32KV2", ""}, {16, 1, 512, "Q16KV1", "_TP"}};
+constexpr Shape kShapes[] = {{32, 2, 128, "Q32KV2", ""}, {16, 1, 128, "Q16KV1", "_TP"}};
 constexpr uint32_t kGqa = 16, kSlTgt = 34, kNsup = 16, kTie = 4;
 constexpr float kQAmp = 32.0f;
 constexpr double kSscale = 0.08838834764831845;   // 128^-0.5
@@ -60,7 +65,7 @@ constexpr double kSscale = 0.08838834764831845;   // 128^-0.5
 // scale 4 in a global layer's cache).
 float kval(uint8_t l) { return l == kTie ? 60.0f : 16.0f * float(l); }
 uint32_t kcode(uint8_t l) { return l == kTie ? 15u : 4u * l; }
-uint32_t blk_keys(uint32_t len, uint32_t tgt) { return std::max(32u, ((len + tgt - 1u) / tgt + 31u) & ~31u); }
+uint32_t blk_keys(uint32_t len, uint32_t tgt) { return std::max(128u, ((len + tgt - 1u) / tgt + 31u) & ~31u); }
 bool pow2(uint32_t n) { return (n & (n - 1u)) == 0; }
 
 struct Mods {
@@ -340,6 +345,7 @@ struct DecodeCase {
   bool by_row;             // the rows carry their positions and slots (several requests' lists)
   uint32_t stride;         // a request's rows in a global layer's cache, by_row only
   bool wild;
+  uint32_t first = 0;      // on the pool: the page table's slot of the list's slot 0
 };
 
 void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc, uint32_t seed) {
@@ -385,8 +391,10 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
       const int64_t b = (p0 >= 2047 ? p0 - 2047 : 0) & ~int64_t(63);   // the first row's first block
       for (int64_t p : {b, b + 63, b + 64}) add_pos(cand, p, floor, top);
     } else {
-      const int64_t b = blk_keys(uint32_t(p0) + 1, tgt), last = (p0 / b) * b;
-      for (int64_t p : {b - 1, b, 2 * b - 1, 2 * b, last - 1, last}) add_pos(cand, p, floor, top);
+      const int64_t b = blk_keys(uint32_t(p0) + 1, tgt), last = (p0 / b) * b, page = p0 / kPage * kPage;
+      for (int64_t p : {b - 1, b, 2 * b - 1, 2 * b, last - 1, last, page - 1, page, page / 2 / kPage * kPage - 1,
+                        page / 2 / kPage * kPage})
+        add_pos(cand, p, floor, top);
     }
     const std::vector<uint32_t> anchor = anchors_in(rng, cand, seen_lo, uint32_t(p0));
     for (uint32_t j = 0; j < kvh; ++j) {
@@ -437,111 +445,143 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
     }
     ctrl[96] = dc.stride;
   }
-  void* d_ctrl = dev.up(ctrl);
   void* d_q = dev.up(q);
   void* d_g = dev.up(g);
-  void* d_k = im.k.upload(dev);
-  void* d_v = im.v.upload(dev);
-  void* d_so = global ? im.so.upload(dev) : nullptr;
+  // the list's arguments that the cache's form decides: flat, and on the pool
+  struct Args {
+    void *ctrl, *k, *v, *so, *pages;
+  } args[2] = {{dev.up(ctrl), im.k.upload(dev), im.v.upload(dev), global ? im.so.upload(dev) : nullptr, nullptr}, {}};
+  if (global) {
+    std::map<uint32_t, uint32_t> last;
+    for (const Row& r : dc.rows) last[r.slot] = std::max(last[r.slot], r.pos);
+    CHECK(!dc.by_row || dc.stride % kPage == 0);
+    const PageMap pm = page_map(rng, last, dc.first, dc.by_row ? dc.stride / kPage : last_pos / kPage + 1);
+    if (dc.by_row)
+      for (uint32_t m = 0; m < M; ++m) ctrl[80 + m] += dc.first;
+    const size_t kv_row = size_t(kvh) * 64, so_row = size_t(kvh) * 32;
+    args[1] = {dev.up(ctrl), pm.copy(dev, args[0].k, kv_row, slot_rows), pm.copy(dev, args[0].v, kv_row, slot_rows),
+               pm.copy(dev, args[0].so, so_row, slot_rows), dev.up(pm.table)};
+  }
   const size_t acc_bytes = size_t(qh) * tgt * M * kHd * 4, ms_bytes = size_t(qh) * tgt * M * 8;
-  const std::string bin = "muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag +
-                          (dc.sliding ? "_W2048_R8192" : "_F");
+  const std::string base = "muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag +
+                           (dc.sliding ? "_W2048_R8192" : "_F");
   const std::string prep = "muse_prep_M" + std::to_string(M) + "_W2048_R8192" + sh.tp;
   // muse_attn_decode_shared where the engine takes it: 4 or more rows of one request with one block length
   const bool can_share = global && M >= 4 && run_of_one &&
                          blk_keys(dc.rows[0].pos + 1, tgt) == blk_keys(dc.rows[n - 1].pos + 1, tgt);
+  std::vector<Build> builds;
+  if (global) builds = global_builds("_G128");
+  else builds.push_back({"", false});
   for (int shared = 0; shared <= (can_share ? 1 : 0); ++shared) {
-    // NaN where no block has been written: a reduce that reads a block its row does not have shows
-    void* d_acc = filled32(dev, acc_bytes, 0xFFFFFFFFu);
-    void* d_ms = filled32(dev, ms_bytes, 0xFFFFFFFFu);
-    void* d_xq = dev.filled(size_t(M) * qn * 2, 0xA5);
-    l0::Kernel kd = mods.kernel(bin, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
-    kd.group_size(shared ? 32u * M : 32u);
-    kd.arg_ptr(0, d_ctrl);
-    kd.arg_ptr(1, d_q);
-    kd.arg_ptr(2, d_k);
-    kd.arg_ptr(3, d_v);
-    if (global) {
-      kd.arg_ptr(4, d_so);
-      kd.arg_ptr(5, d_acc);
-      kd.arg_ptr(6, d_ms);
-    } else {
-      kd.arg_ptr(4, d_acc);
-      kd.arg_ptr(5, d_ms);
-    }
-    dev.run(kd, kvh, tgt, shared ? 1u : M);
-    char name[160];
-    std::snprintf(name, sizeof name, "%s %s M %u rows %u pos %u%s%s%s", dc.sliding ? "sliding" : "global", sh.tag, M,
-                  n, dc.rows[0].pos, dc.by_row ? " by row" : "", shared ? " shared" : "", dc.wild ? " wild" : "");
-    std::vector<uint16_t> got_xq, want_xq;
-    if (dc.sliding) {
-      l0::Kernel kr = mods.kernel(bin, "muse_attn_reduce_gate_q");
-      kr.group_size(qh * 32u);
-      kr.arg_ptr(0, d_ctrl);
-      kr.arg_ptr(1, d_acc);
-      kr.arg_ptr(2, d_ms);
-      kr.arg_ptr(3, d_g);
-      kr.arg_ptr(4, d_xq);
-      dev.run(kr, 1, M);
-    } else {
-      void* d_out = dev.filled(size_t(M) * qn * 2, 0xA5);
-      void* d_am = dev.filled(size_t(M) * 2 * qh * 4, 0xA5);
-      l0::Kernel kr = mods.kernel(bin, "muse_attn_reduce_gate_h2");
-      kr.group_size(64);
-      kr.arg_ptr(0, d_ctrl);
-      kr.arg_ptr(1, d_acc);
-      kr.arg_ptr(2, d_ms);
-      kr.arg_ptr(3, d_g);
-      kr.arg_ptr(4, d_out);
-      kr.arg_ptr(5, d_am);
-      dev.run(kr, 2 * qh, M);
-      l0::Kernel kq = mods.kernel(prep, "muse_quant_row");
-      kq.group_size(256);
-      kq.arg_ptr(0, d_out);
-      kq.arg_ptr(1, d_am);
-      kq.arg(2, 2 * qh);
-      kq.arg(3, qn);
-      kq.arg_ptr(4, d_xq);
-      dev.run(kq, qn / 256, M);
-      // the gated output, word for word where the cache fixes it; zeros in the rows past the list
-      const std::vector<uint16_t> out = dev.down<uint16_t>(d_out, size_t(M) * qn);
-      std::vector<uint8_t> dd(dec);
-      for (auto& x : dd) x = x == 1 ? 1 : 2;
-      std::vector<uint16_t> yy(y);
-      for (size_t i = size_t(n) * qn; i < size_t(M) * qn; ++i) {
-        dd[i] = 1;
-        yy[i] = 0;
+    std::vector<uint32_t> acc0, ms0;   // the first build's partial results
+    for (const Build& build : builds) {
+      const std::string bin = base + build.sfx;
+      const Args& a = args[build.paged];
+      // NaN where no block has been written: a reduce that reads a block its row does not have shows
+      void* d_acc = filled32(dev, acc_bytes, 0xFFFFFFFFu);
+      void* d_ms = filled32(dev, ms_bytes, 0xFFFFFFFFu);
+      void* d_xq = dev.filled(size_t(M) * qn * 2, 0xA5);
+      l0::Kernel kd = mods.kernel(bin, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
+      kd.group_size(shared ? 32u * M : 32u);
+      kd.arg_ptr(0, a.ctrl);
+      kd.arg_ptr(1, d_q);
+      kd.arg_ptr(2, a.k);
+      kd.arg_ptr(3, a.v);
+      if (global) {
+        kd.arg_ptr(4, a.so);
+        kd.arg_ptr(5, d_acc);
+        kd.arg_ptr(6, d_ms);
+        if (build.paged) kd.arg_ptr(7, a.pages);
+      } else {
+        kd.arg_ptr(4, d_acc);
+        kd.arg_ptr(5, d_ms);
       }
-      check_words(t, st, out, yy, dd, std::string(name) + ": gated output");
-      // each half head's largest |y|
-      const std::vector<float> am = dev.down<float>(d_am, size_t(M) * 2 * qh);
-      std::vector<float> got_am, want_am;
-      for (uint32_t m = 0; m < M; ++m)
-        for (uint32_t gi = 0; gi < 2 * qh; ++gi) {
-          if (m < n && !row_fixed[m]) continue;
-          float a = 0.0f;
-          for (uint32_t d = 0; d < 64 && m < n; ++d)
-            a = std::max(a, std::fabs(bf16_to_f32(y[size_t(m) * qn + gi * 64 + d])));
-          got_am.push_back(am[size_t(m) * 2 * qh + gi]);
-          want_am.push_back(a);
+      dev.run(kd, kvh, tgt, shared ? 1u : M);
+      char name[160];
+      std::snprintf(name, sizeof name, "%s %s%s M %u rows %u pos %u%s%s%s", dc.sliding ? "sliding" : "global", sh.tag,
+                    build.sfx.c_str(), M, n, dc.rows[0].pos, dc.by_row ? " by row" : "", shared ? " shared" : "",
+                    dc.wild ? " wild" : "");
+      if (global) {
+        std::vector<uint32_t> acc = dev.down<uint32_t>(d_acc, acc_bytes / 4);
+        std::vector<uint32_t> ms = dev.down<uint32_t>(d_ms, ms_bytes / 4);
+        if (acc0.empty()) {
+          acc0 = std::move(acc);
+          ms0 = std::move(ms);
+        } else {
+          same(t, acc, acc0, std::string(name) + ": sums a block against the flat build's");
+          same(t, ms, ms0, std::string(name) + ": maxima a block against the flat build's");
         }
-      same(t, got_am, want_am, std::string(name) + ": maxima");
-    }
-    const std::vector<uint16_t> gx = dev.down<uint16_t>(d_xq, size_t(M) * qn);
-    for (uint32_t m = 0; m < M; ++m) {
-      if (m < n && !row_fixed[m]) {
-        st.skipped += qn;
-        continue;
       }
-      for (uint32_t i = 0; i < qn; ++i) {
-        got_xq.push_back(gx[size_t(m) * qn + i]);
-        // past the list: a sliding layer's reduce writes nothing, a global layer's activation of zeros is zero
-        want_xq.push_back(m < n ? xq[size_t(m) * qn + i] : uint16_t(dc.sliding ? 0xA5A5 : 0));
+      std::vector<uint16_t> got_xq, want_xq;
+      if (dc.sliding) {
+        l0::Kernel kr = mods.kernel(bin, "muse_attn_reduce_gate_q");
+        kr.group_size(qh * 32u);
+        kr.arg_ptr(0, a.ctrl);
+        kr.arg_ptr(1, d_acc);
+        kr.arg_ptr(2, d_ms);
+        kr.arg_ptr(3, d_g);
+        kr.arg_ptr(4, d_xq);
+        dev.run(kr, 1, M);
+      } else {
+        void* d_out = dev.filled(size_t(M) * qn * 2, 0xA5);
+        void* d_am = dev.filled(size_t(M) * 2 * qh * 4, 0xA5);
+        l0::Kernel kr = mods.kernel(bin, "muse_attn_reduce_gate_h2");
+        kr.group_size(64);
+        kr.arg_ptr(0, a.ctrl);
+        kr.arg_ptr(1, d_acc);
+        kr.arg_ptr(2, d_ms);
+        kr.arg_ptr(3, d_g);
+        kr.arg_ptr(4, d_out);
+        kr.arg_ptr(5, d_am);
+        dev.run(kr, 2 * qh, M);
+        l0::Kernel kq = mods.kernel(prep, "muse_quant_row");
+        kq.group_size(256);
+        kq.arg_ptr(0, d_out);
+        kq.arg_ptr(1, d_am);
+        kq.arg(2, 2 * qh);
+        kq.arg(3, qn);
+        kq.arg_ptr(4, d_xq);
+        dev.run(kq, qn / 256, M);
+        // the gated output, word for word where the cache fixes it; zeros in the rows past the list
+        const std::vector<uint16_t> out = dev.down<uint16_t>(d_out, size_t(M) * qn);
+        std::vector<uint8_t> dd(dec);
+        for (auto& x : dd) x = x == 1 ? 1 : 2;
+        std::vector<uint16_t> yy(y);
+        for (size_t i = size_t(n) * qn; i < size_t(M) * qn; ++i) {
+          dd[i] = 1;
+          yy[i] = 0;
+        }
+        check_words(t, st, out, yy, dd, std::string(name) + ": gated output");
+        // each half head's largest |y|
+        const std::vector<float> am = dev.down<float>(d_am, size_t(M) * 2 * qh);
+        std::vector<float> got_am, want_am;
+        for (uint32_t m = 0; m < M; ++m)
+          for (uint32_t gi = 0; gi < 2 * qh; ++gi) {
+            if (m < n && !row_fixed[m]) continue;
+            float a = 0.0f;
+            for (uint32_t d = 0; d < 64 && m < n; ++d)
+              a = std::max(a, std::fabs(bf16_to_f32(y[size_t(m) * qn + gi * 64 + d])));
+            got_am.push_back(am[size_t(m) * 2 * qh + gi]);
+            want_am.push_back(a);
+          }
+        same(t, got_am, want_am, std::string(name) + ": maxima");
       }
+      const std::vector<uint16_t> gx = dev.down<uint16_t>(d_xq, size_t(M) * qn);
+      for (uint32_t m = 0; m < M; ++m) {
+        if (m < n && !row_fixed[m]) {
+          st.skipped += qn;
+          continue;
+        }
+        for (uint32_t i = 0; i < qn; ++i) {
+          got_xq.push_back(gx[size_t(m) * qn + i]);
+          // past the list: a sliding layer's reduce writes nothing, a global layer's activation of zeros is zero
+          want_xq.push_back(m < n ? xq[size_t(m) * qn + i] : uint16_t(dc.sliding ? 0xA5A5 : 0));
+        }
+      }
+      st.exact += want_xq.size();
+      zeros_equal(t, got_xq, want_xq, std::string(name) + ": int8 activation");
+      ++st.lists;
     }
-    st.exact += want_xq.size();
-    zeros_equal(t, got_xq, want_xq, std::string(name) + ": int8 activation");
-    ++st.lists;
   }
   dev.release();
 }
@@ -612,14 +652,14 @@ std::vector<uint16_t> launch_pf(Dev& dev, Mods& mods, const Shape& sh, PfKind ki
 }
 
 // A global layer's packed cache [depth] through muse_kv_widen: bf16 K and V [depth][kvh][128], with `pad` rows of
-// 0xA5 behind them that the kernel must leave alone.
+// 0xA5 behind them that the kernel must leave alone. A pool build takes the page table, `pages`.
 void widen(Dev& dev, Mods& mods, const Shape& sh, void* d_k, void* d_v, void* d_so, uint32_t depth, void** wk,
-           void** wv, size_t* pad_bytes) {
+           void** wv, size_t* pad_bytes, const std::string& sfx = "", void* pages = nullptr) {
   const size_t row = size_t(sh.kvh) * kHd * 2, rows = (size_t(depth) + 15) / 16 * 16 + 64;
   *pad_bytes = (rows - depth) * row;
   *wk = filled32(dev, rows * row, 0xA5A5A5A5u);
   *wv = filled32(dev, rows * row, 0xA5A5A5A5u);
-  l0::Kernel wd = mods.kernel(std::string("muse_prep_M4096_W0") + sh.tp, "muse_kv_widen");
+  l0::Kernel wd = mods.kernel(std::string("muse_prep_M4096_W0") + sh.tp + sfx, "muse_kv_widen");
   wd.group_size(256);
   wd.arg_ptr(0, d_k);
   wd.arg_ptr(1, d_v);
@@ -627,6 +667,7 @@ void widen(Dev& dev, Mods& mods, const Shape& sh, void* d_k, void* d_v, void* d_
   wd.arg_ptr(3, *wk);
   wd.arg_ptr(4, *wv);
   wd.arg(5, depth);
+  if (pages) wd.arg_ptr(6, pages);
   dev.run(wd, (depth + 15) / 16, sh.kvh);
 }
 
@@ -679,9 +720,11 @@ void run_pf(Dev& dev, Mods& mods, Tally& t, Stats& st, const Shape& sh, PfKind k
   b.k = im.k.upload(dev);
   b.v = im.v.upload(dev);
   if (global) {
-    void *wk, *wv;
-    size_t pad;
-    widen(dev, mods, sh, b.k, b.v, im.so.upload(dev), depth, &wk, &wv, &pad);
+    void* d_so = im.so.upload(dev);
+    const PageMap pm = page_map(rng, {{0u, depth - 1}}, 0, (depth - 1) / kPage + 1);
+    void* const paged[3] = {pm.copy(dev, b.k, size_t(kvh) * 64, rows), pm.copy(dev, b.v, size_t(kvh) * 64, rows),
+                            pm.copy(dev, d_so, size_t(kvh) * 32, rows)};
+    void* d_pages = dev.up(pm.table);
     // the unpacked cache: every key's words, zeros where nothing is planted, nothing past the depth
     const size_t words = size_t(depth) * kvh * kHd;
     std::vector<uint16_t> want_k(words, 0), want_v(words, 0);
@@ -692,13 +735,20 @@ void run_pf(Dev& dev, Mods& mods, Tally& t, Stats& st, const Shape& sh, PfKind k
           want_k[(size_t(p) * kvh + j) * kHd + d] = f32_to_bf16(float(kcode(key.lvl[d / 8])) * 4.0f);
           want_v[(size_t(p) * kvh + j) * kHd + d] = key.v[d];
         }
-    same(t, dev.down<uint16_t>(wk, words), want_k, std::string(name) + ": widened K");
-    same(t, dev.down<uint16_t>(wv, words), want_v, std::string(name) + ": widened V");
-    untouched(t, dev.down<uint8_t>(static_cast<char*>(wk) + words * 2, pad), 0, pad, 0xA5,
-              std::string(name) + ": widened K");
-    untouched(t, dev.down<uint8_t>(static_cast<char*>(wv) + words * 2, pad), 0, pad, 0xA5,
-              std::string(name) + ": widened V");
-    st.exact += 2 * words;
+    void *wk = nullptr, *wv = nullptr;
+    for (const Build& build : global_builds("_G256")) {
+      size_t pad;
+      if (build.paged)
+        widen(dev, mods, sh, paged[0], paged[1], paged[2], depth, &wk, &wv, &pad, build.sfx, d_pages);
+      else
+        widen(dev, mods, sh, b.k, b.v, d_so, depth, &wk, &wv, &pad, build.sfx);
+      const std::string what = std::string(name) + build.sfx;
+      same(t, dev.down<uint16_t>(wk, words), want_k, what + ": widened K");
+      same(t, dev.down<uint16_t>(wv, words), want_v, what + ": widened V");
+      untouched(t, dev.down<uint8_t>(static_cast<char*>(wk) + words * 2, pad), 0, pad, 0xA5, what + ": widened K");
+      untouched(t, dev.down<uint8_t>(static_cast<char*>(wv) + words * 2, pad), 0, pad, 0xA5, what + ": widened V");
+      st.exact += 2 * words;
+    }
     b.k = wk;
     b.v = wv;
   }
@@ -845,37 +895,51 @@ void random_decode(Dev& dev, Mods& mods, Tally& t, const Shape& sh, uint32_t M, 
   ctrl[0] = pos;
   ctrl[1] = M;
   void* d_ctrl = dev.up(ctrl);
-  void* d_acc = filled32(dev, size_t(qh) * tgt * M * kHd * 4, 0xFFFFFFFFu);
-  void* d_ms = filled32(dev, size_t(qh) * tgt * M * 8, 0xFFFFFFFFu);
-  void* d_out = dev.filled(size_t(M) * qn * 2, 0xA5);
-  void* d_am = dev.filled(size_t(M) * 2 * qh * 4, 0xA5);
-  const std::string bin = "muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag + "_F";
+  void* d_q = dev.up(q);
+  void* d_g = dev.up(std::vector<uint16_t>(size_t(M) * qn, f32_to_bf16(40.0f)));
+  const PageMap pm = page_map(rng, {{0u, pos + M - 1}}, 0, (pos + M - 1) / kPage + 1);
+  void* const cache[2][3] = {{c.d_k, c.d_v, c.d_so},
+                             {pm.copy(dev, c.d_k, size_t(kvh) * 64, size_t(pos) + M),
+                              pm.copy(dev, c.d_v, size_t(kvh) * 64, size_t(pos) + M),
+                              pm.copy(dev, c.d_so, size_t(kvh) * 32, size_t(pos) + M)}};
+  void* d_pages = dev.up(pm.table);
+  const std::string base = "muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag + "_F";
   const bool shared = M >= 4 && blk_keys(pos + 1, tgt) == blk_keys(pos + M, tgt);
-  l0::Kernel kd = mods.kernel(bin, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
-  kd.group_size(shared ? 32u * M : 32u);
-  kd.arg_ptr(0, d_ctrl);
-  kd.arg_ptr(1, dev.up(q));
-  kd.arg_ptr(2, c.d_k);
-  kd.arg_ptr(3, c.d_v);
-  kd.arg_ptr(4, c.d_so);
-  kd.arg_ptr(5, d_acc);
-  kd.arg_ptr(6, d_ms);
-  dev.run(kd, kvh, tgt, shared ? 1u : M);
-  l0::Kernel kr = mods.kernel(bin, "muse_attn_reduce_gate_h2");
-  kr.group_size(64);
-  kr.arg_ptr(0, d_ctrl);
-  kr.arg_ptr(1, d_acc);
-  kr.arg_ptr(2, d_ms);
-  kr.arg_ptr(3, dev.up(std::vector<uint16_t>(size_t(M) * qn, f32_to_bf16(40.0f))));
-  kr.arg_ptr(4, d_out);
-  kr.arg_ptr(5, d_am);
-  dev.run(kr, 2 * qh, M);
+  std::vector<uint16_t> out;   // the first build's
+  for (const Build& build : global_builds("_G128")) {
+    void* d_acc = filled32(dev, size_t(qh) * tgt * M * kHd * 4, 0xFFFFFFFFu);
+    void* d_ms = filled32(dev, size_t(qh) * tgt * M * 8, 0xFFFFFFFFu);
+    void* d_out = dev.filled(size_t(M) * qn * 2, 0xA5);
+    void* d_am = dev.filled(size_t(M) * 2 * qh * 4, 0xA5);
+    l0::Kernel kd = mods.kernel(base + build.sfx, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
+    kd.group_size(shared ? 32u * M : 32u);
+    kd.arg_ptr(0, d_ctrl);
+    kd.arg_ptr(1, d_q);
+    for (uint32_t i = 0; i < 3; ++i) kd.arg_ptr(2 + i, cache[build.paged][i]);
+    kd.arg_ptr(5, d_acc);
+    kd.arg_ptr(6, d_ms);
+    if (build.paged) kd.arg_ptr(7, d_pages);
+    dev.run(kd, kvh, tgt, shared ? 1u : M);
+    l0::Kernel kr = mods.kernel(base + build.sfx, "muse_attn_reduce_gate_h2");
+    kr.group_size(64);
+    kr.arg_ptr(0, d_ctrl);
+    kr.arg_ptr(1, d_acc);
+    kr.arg_ptr(2, d_ms);
+    kr.arg_ptr(3, d_g);
+    kr.arg_ptr(4, d_out);
+    kr.arg_ptr(5, d_am);
+    dev.run(kr, 2 * qh, M);
+    std::vector<uint16_t> got = dev.down<uint16_t>(d_out, size_t(M) * qn);
+    if (out.empty())
+      out = std::move(got);
+    else
+      same(t, got, out, "random " + base + build.sfx + " pos " + std::to_string(pos) + " against the flat build");
+  }
   std::vector<uint32_t> lo(M, 0), hi(M);
   for (uint32_t m = 0; m < M; ++m) hi[m] = pos + m;
   char name[120];
   std::snprintf(name, sizeof name, "random global %s M %u pos %u%s", sh.tag, M, pos, shared ? " shared" : "");
-  dense_check(t, name, q, c.k, c.v, sh, M, lo, hi, [](uint32_t p) { return p; },
-              dev.down<uint16_t>(d_out, size_t(M) * qn));
+  dense_check(t, name, q, c.k, c.v, sh, M, lo, hi, [](uint32_t p) { return p; }, out);
   dev.release();
 }
 
@@ -925,10 +989,15 @@ int main() {
       // the plain step at every position named above
       for (const uint32_t P : {0u, 1u, 31u, 32u, 2046u, 2047u, 2048u, 2049u, 8191u, 8192u, 8193u, 1000000u})
         run_decode(dev, mods, t, st, {&sh, sliding, 1, {{P, 0}}, false, 0, (seed & 1) != 0}, seed), ++seed;
+      // a global row's blocks of 160 and 192 keys, some across a page's edge, its last key before, on and after one
+      if (!sliding)
+        for (const uint32_t P : {4095u, 4096u, 18431u, 18432u, 20479u, 20480u, 20481u, 22527u, 22528u})
+          run_decode(dev, mods, t, st, {&sh, false, 1, {{P, 0}}, false, 0, (seed & 1) != 0}, seed), ++seed;
       for (const uint32_t M : {2u, 4u, 8u, 16u}) {
         // a run of positions across each edge: every row active, the last one or more left out
-        for (const uint32_t e : {0u, 31u, 2047u, 8191u, 1000000u}) {
+        for (const uint32_t e : {0u, 31u, 2047u, 8191u, 18431u, 20479u, 22527u, 1000000u}) {
           if (!sliding && e == 1000000u && M != 16) continue;   // a million packed keys once a shape
+          if (sliding && e > 8191u && e < 1000000u) continue;   // blocks across a page's edge: the global layers'
           const uint32_t P = e == 0 ? 0 : e - M + 1 + M / 2;
           std::vector<uint32_t> counts{M};
           if (e == 31 || e == 8191) counts.push_back(M - 1);
@@ -947,14 +1016,27 @@ int main() {
             const uint32_t run = m * 3 / n;
             rows.push_back({start[run] + (m - (run * n + 2) / 3), slot[run]});
           }
-          run_decode(dev, mods, t, st, {&sh, sliding, M, rows, true, 9216, (seed & 1) != 0}, seed), ++seed;
+          run_decode(dev, mods, t, st, {&sh, sliding, M, rows, true, 10240, (seed & 1) != 0}, seed), ++seed;
         }
         // one request's run in slot 1 of 2, its rows with their positions: the shared entry behind a slot offset
         std::vector<Row> rows;
         for (uint32_t m = 0; m < M; ++m) rows.push_back({600 + m, 1});
-        run_decode(dev, mods, t, st, {&sh, sliding, M, rows, true, 9216, false}, seed), ++seed;
+        run_decode(dev, mods, t, st, {&sh, sliding, M, rows, true, 10240, false}, seed), ++seed;
       }
     }
+  // the 16th request at the largest context, 1,048,576 positions: the page table's last entries, alone and beside the
+  // 15th's first pages
+  for (const Shape& sh : kShapes) {
+    constexpr uint32_t kMost = 1048576;
+    run_decode(dev, mods, t, st, {&sh, false, 1, {{kMost - 1, 0}}, true, kMost, false, 15}, seed), ++seed;
+    std::vector<Row> run, two;
+    for (uint32_t m = 0; m < 16; ++m) {
+      run.push_back({kMost - 16 + m, 0});
+      two.push_back(m < 8 ? Row{2044 + m, 0} : Row{kMost - 16 + m, 1});
+    }
+    run_decode(dev, mods, t, st, {&sh, false, 16, run, true, kMost, false, 15}, seed), ++seed;
+    run_decode(dev, mods, t, st, {&sh, false, 16, two, true, kMost, false, 14}, seed), ++seed;
+  }
   std::printf("decode: %zu lists, %zu values exact, %zu not fixed by the cache\n", st.lists, st.exact, st.skipped);
   const size_t decode_lists = st.lists;
 
@@ -970,7 +1052,8 @@ int main() {
       run_pf(dev, mods, t, st, sh, kPfSliding, c.pos, c.C, (seed & 1) != 0, seed), ++seed;
     for (const Chunk c : {Chunk{0, 1}, Chunk{0, 15}, Chunk{0, 16}, Chunk{0, 17}, Chunk{0, 63}, Chunk{0, 64},
                           Chunk{0, 65}, Chunk{0, 320}, Chunk{0, 321}, Chunk{0, 4096}, Chunk{1000, 17},
-                          Chunk{1000, 321}, Chunk{8100, 320}, Chunk{70000, 64}})
+                          Chunk{1000, 321}, Chunk{2031, 17}, Chunk{2032, 17}, Chunk{3000, 4096}, Chunk{8100, 320},
+                          Chunk{70000, 64}})
       run_pf(dev, mods, t, st, sh, kPfGlobal, c.pos, c.C, (seed & 1) != 0, seed), ++seed;
     // the split form where the engine takes it: at most 192 rows, 4,096 keys or more
     for (const Chunk c : {Chunk{4095, 1}, Chunk{4090, 15}, Chunk{5000, 16}, Chunk{5000, 17}, Chunk{8100, 63},
@@ -986,6 +1069,8 @@ int main() {
   random_decode(dev, mods, t, kShapes[0], 1, 3000, 101);
   random_decode(dev, mods, t, kShapes[0], 16, 2000, 102);
   random_decode(dev, mods, t, kShapes[1], 8, 2500, 103);
+  random_decode(dev, mods, t, kShapes[0], 16, 22520, 109);
+  random_decode(dev, mods, t, kShapes[1], 1, 20480, 110);
   random_pf(dev, mods, t, kShapes[0], kPfSliding, 8180, 17, 104);
   random_pf(dev, mods, t, kShapes[0], kPfGlobal, 1000, 17, 105);
   random_pf(dev, mods, t, kShapes[0], kPfSplit, 4500, 17, 106);

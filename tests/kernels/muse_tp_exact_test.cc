@@ -11,6 +11,8 @@
 //   muse_post_add_q_tp  (muse_prep_M4096_W2048_R8192_TP and muse_prep_M4096_I8_TP) the prompt pass's post norm,
 //                       residual add, next norm and int8 activation over the two cards' bf16 partials, against the
 //                       recipe (tools/oracle/muse_ref.py: norm, quant_act_int8) at chunks of 1 to 4,096 rows.
+//   muse_post_row_tp, muse_post_row  the three launches muse_post_a(_tp), muse_post_h and muse_post_norm_q as one, where
+//                       the build holds them: every word those three leave, on two cards and on one.
 //   tp_argmax_stage1/2  (tp.cl at Muse's defines: muse_tp_argmax_B0 / _B101024 and the 16-row pair) a card's half of
 //                       the vocabulary: the largest value, ties to the lower id, NaN never, the id offset by the
 //                       half's first id, the value's bits beside it.
@@ -18,9 +20,12 @@
 // Inputs that reach the edges: all-zero rows; a pair whose odd column is +0 or -0 beside a non-zero even column (its
 // 32-bit word has a zero exponent field: a denormal when read as a float); pairs of NaN; the largest and the smallest
 // normal bf16; sums that round to even; rows that cancel between the cards; rows far below each norm's eps.
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <random>
 #include <string>
@@ -289,6 +294,120 @@ void post_a_tp_timeout(Dev& dev, Tally& t) {
   dev.release();
 }
 
+// The post-add as one launch against its three, as card `rank` of two or on one card: random rows of several scales, a
+// row of few magnitudes (many equal products h * next with other factors), a zero row, three calls in a row. A fourth
+// call has pairs of the NaN whose bits are all ones on both cards and one in h, a fifth a word of the peer's that
+// never comes.
+void post_row(Dev& dev, Tally& t, uint32_t M, bool tp, uint32_t rank) {
+  const std::string sfx = tp ? "_TP" : "", ms = std::to_string(M), bin = "muse_post_row_M" + ms + sfx;
+  if (!std::filesystem::exists(kernels::path(bin))) return;
+  const std::string tag = bin + " card " + std::to_string(rank);
+  l0::Module mod(dev.ctx, kernels::path(bin)), old(dev.ctx, kernels::path("muse_prep_M" + ms + "_W2048_R8192" + sfx));
+  l0::Kernel kr = mod.kernel(tp ? "muse_post_row_tp" : "muse_post_row");
+  l0::Kernel ka = old.kernel(tp ? "muse_post_a_tp" : "muse_post_a"), kh = old.kernel("muse_post_h"),
+             kn = old.kernel("muse_post_norm_q");
+  std::mt19937 rng(31 * M + rank);
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  const float few[] = {0.5f, 1.0f, 2.0f, -0.5f, -1.0f, -2.0f};
+  std::uniform_int_distribution<int> pick(0, 5);
+  std::vector<float> post(H), next(H);
+  for (uint32_t k = 0; k < H; ++k) {
+    post[k] = 1.0f + 0.3f * nd(rng);
+    next[k] = k % 2 ? 1.0f + 0.3f * nd(rng) : few[pick(rng)];
+  }
+  void *d_part = dev.alloc(size_t(M) * H * 4), *d_post = dev.up(post), *d_next = dev.up(next);
+  struct Side {
+    void *land, *peer, *ctr, *state, *h, *xq;
+  };
+  std::array<Side, 2> side;
+  for (Side& s : side)
+    s = {dev.filled(size_t(kBoxWords) * 4), dev.filled(size_t(kBoxWords) * 4), dev.filled(size_t(G) * kRows * 4),
+         dev.filled(kStateWords * 4),       dev.alloc(size_t(M + 1) * H * 2),  dev.alloc(size_t(M + 1) * H * 2)};
+  void *d_a = dev.alloc(size_t(M) * H * 2), *d_ssa = dev.alloc(size_t(M) * G * 4), *d_ssh = dev.alloc(size_t(M) * G * 4),
+       *d_mh = dev.alloc(size_t(M) * G * 4), *d_mn = dev.alloc(size_t(M) * G * 4);
+  const uint32_t calls = tp ? 5 : 4;
+  for (uint32_t call = 1; call <= calls; ++call) {
+    std::vector<float> part(size_t(M) * H);
+    std::vector<uint16_t> peer(size_t(M) * H), h(size_t(M + 1) * H, 0xA5A5);
+    for (uint32_t m = 0; m < M; ++m) {
+      const uint32_t kind = (m + call) % 5;
+      const float scale = std::ldexp(1.0f, -12 + 6 * int((m + call) % 4));
+      for (uint32_t k = 0; k < H; ++k) {
+        const size_t i = size_t(m) * H + k;
+        part[i] = kind == 0 ? 0.0f : kind == 1 ? few[pick(rng)] : scale * nd(rng);
+        peer[i] = kind == 0 ? 0 : f32_to_bf16(kind == 1 ? few[pick(rng)] : scale * nd(rng));
+        h[i] = f32_to_bf16(kind == 1 ? few[pick(rng)] : 4.0f * nd(rng));
+      }
+    }
+    if (call == 4) {
+      const size_t last = size_t(M - 1) * H;
+      for (const size_t i : {last + 6, last + 7}) part[i] = std::bit_cast<float>(0xFFFF0000u);
+      for (const size_t i : {last + 700, last + 701}) peer[i] = 0xFFFF;
+      h[300] = 0x7FC0;
+    }
+    std::vector<uint32_t> land(kBoxWords, 0);
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t w = 0; w < H / 2; ++w)
+        land[size_t(call & 1u) * kSlotWords + size_t(m) * (H / 2) + w] =
+            mail_word(peer[size_t(m) * H + 2 * w], peer[size_t(m) * H + 2 * w + 1]);
+    if (call == 5) land[size_t(call & 1u) * kSlotWords + 3 * 128 + 77] = 0;   // row 0, chunk 3
+    dev.put(d_part, part);
+    for (const Side& s : side) {
+      dev.put(s.land, land);
+      dev.put(s.h, h);
+      dev.put(s.xq, std::vector<uint8_t>(size_t(M + 1) * H * 2, 0xA5));
+    }
+    const auto mail = [&](l0::Kernel& k, uint32_t a, const Side& s) {
+      k.arg_ptr(a++, s.peer);
+      k.arg_ptr(a++, s.land);
+      k.arg_ptr(a++, s.ctr);
+      k.arg_ptr(a++, s.state);
+      k.arg(a++, uint32_t(1) << 10);
+      k.arg(a++, rank);
+      return a;
+    };
+    ka.group_size(tp ? 128 : 256);
+    ka.arg_ptr(0, d_part);
+    ka.arg(1, uint32_t(1));
+    uint32_t a = tp ? mail(ka, 2, side[0]) : 2;
+    ka.arg_ptr(a++, d_a);
+    ka.arg_ptr(a++, d_ssa);
+    dev.run(ka, G, M);
+    kh.group_size(256);
+    a = 0;
+    for (void* p : {d_a, d_ssa}) kh.arg_ptr(a++, p);
+    kh.arg(a++, G);
+    for (void* p : {d_post, side[0].h, d_next, d_ssh, d_mh, d_mn}) kh.arg_ptr(a++, p);
+    dev.run(kh, G, M);
+    kn.group_size(256);
+    a = 0;
+    for (void* p : {side[0].h, d_next, d_ssh, d_mh, d_mn}) kn.arg_ptr(a++, p);
+    kn.arg(a++, G);
+    kn.arg_ptr(a++, side[0].xq);
+    dev.run(kn, G, M);
+
+    kr.group_size(832);
+    kr.arg_ptr(0, d_part);
+    a = tp ? mail(kr, 1, side[1]) : 1;
+    for (void* p : {d_post, side[1].h, d_next, side[1].xq}) kr.arg_ptr(a++, p);
+    dev.run(kr, 1, M);
+
+    const std::string what = tag + " call " + std::to_string(call);
+    const auto equal = [&](void* Side::*p, size_t words, const char* name) {
+      same(t, dev.down<uint32_t>(side[1].*p, words), dev.down<uint32_t>(side[0].*p, words), what + name);
+    };
+    equal(&Side::h, size_t(M + 1) * H / 2, ": h");
+    equal(&Side::xq, size_t(M + 1) * H / 2, ": the next activation");
+    equal(&Side::peer, kBoxWords, ": the words sent");
+    equal(&Side::land, kBoxWords, ": the box left empty");
+    equal(&Side::ctr, size_t(G) * kRows, ": the call counters");
+    equal(&Side::state, kStateWords, ": the state");
+    if (call == 5)
+      t.fail(what + ": the missing word is a timeout", dev.down<uint32_t>(side[1].state, kStateWords)[kStatus] != kTimeout, 1);
+  }
+  dev.release();
+}
+
 // --- the prompt pass's post-add over two cards' partials -----------------------------------------------------------
 
 struct PostRows {
@@ -549,6 +668,10 @@ int main() {
   for (const uint32_t M : {1u, 2u, 4u, 8u, 16u})
     for (uint32_t rank = 0; rank < 2; ++rank) post_a_tp(dev, t, M, rank);
   post_a_tp_timeout(dev, t);
+  for (const uint32_t M : {1u, 2u, 4u, 8u, 16u}) {
+    post_row(dev, t, M, false, 0);
+    for (uint32_t rank = 0; rank < 2; ++rank) post_row(dev, t, M, true, rank);
+  }
   for (const bool i8 : {false, true}) {
     for (const uint32_t C : {1u, 15u, 16u, 17u, 63u, 64u, 65u, 320u, 321u, 4096u}) post_add_q_tp(dev, t, i8, C, false);
     for (const uint32_t C : {17u, 321u}) post_add_q_tp(dev, t, i8, C, true);

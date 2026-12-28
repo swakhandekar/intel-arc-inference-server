@@ -866,14 +866,14 @@ int main(int argc, char** argv) {
     CHECK_EQ(rq::pf_batch_blocks_gu(ours), 81u);
     CHECK_EQ(rq::pf_batch_blocks_dn(ours), 163u);
     CHECK_EQ(rq::pf_tiles(ours, rq::kPfC), 1200u);
-    // the tap staging of several prompts in one call: every run its drafter's window before its grid point and the rows
-    // from there to its end, at every place of the end on the grid
-    for (const uint32_t seqs : {2u, 4u, 8u, 16u})
+    // the tap staging of a call's prompts: every run its drafter's window before its grid point and the rows from there
+    // to its end, at every place of the end on the grid
+    for (const uint32_t seqs : {1u, 2u, 4u, 8u, 16u})
       for (uint32_t end = 40000; end < 40000 + runtime::kRestoreGrid; ++end) {
         const uint32_t run = uint32_t(end - (runtime::prefill_grid_point(end) - 2048));
         CHECK(rq::df_staging_rows(2048, seqs, 65536) >= seqs * run);
       }
-    CHECK_EQ(rq::df_staging_rows(2048, 1, 65536), 2048u);
+    CHECK_EQ(rq::df_staging_rows(2048, 1, 2048), 2048u);
     CHECK_EQ(rq::df_staging_rows(2048, 16, 16384), 16384u);   // never more than the call's rows
     // the sets that take the second binaries: short first chunks and deep ones of the kPfC walk, no wider walk
     CHECK(!rq::tp_short_set(2048, 0, 2048) && !rq::tp_short_set(2048, 7168, 1024));
@@ -1238,8 +1238,10 @@ int main(int argc, char** argv) {
                    halves = rq::tp_drafter_halves_bytes(dd, ours.hidden, ours.vocab, L, i8);
       CHECK(pt[0].dflash && pt[1].dflash && head > 0);
       CHECK(halves > size_t(124160 / 16) * (ours.hidden / 64) * 72 * 4);
-      const size_t staging0 = rq::df_staging_bytes(ours.hidden, uint32_t(dd.taps.size()), dd.max_window());
-      CHECK_EQ(pt[0].drafter + pt[1].drafter, want + rq::tp_drafter_head_bytes(ours) + halves + staging0);
+      const uint32_t taps = uint32_t(dd.taps.size()), w = dd.max_window();
+      const size_t staging = rq::df_staging_bytes(ours.hidden, taps, rq::df_staging_rows(w, 1, rq::kTpPfChunks * rq::kPfC));
+      CHECK_EQ(pt[0].drafter + pt[1].drafter, want - rq::df_staging_bytes(ours.hidden, taps, w) +
+                                                  rq::tp_drafter_head_bytes(ours) + halves + 2 * staging);
       CHECK(pt[0].drafter > pt[1].drafter - rq::tp_drafter_head_bytes(ours));
       std::printf("dflash tp: card 0 %.3f GB (the layers), card 1 %.3f GB (the int8 head %.3f + the head side %.3f + "
                   "the staging)\n", pt[0].drafter / 1e9, pt[1].drafter / 1e9, rq::tp_drafter_head_bytes(ours) / 1e9,
@@ -1682,11 +1684,10 @@ int main(int argc, char** argv) {
                       got += pd[dev].drafter;
                       alone += p1[dev].drafter;
                     }
-                    const uint32_t taps = uint32_t(dd.taps.size()), w = dd.max_window();
-                    const size_t staged =
-                        rq::df_staging_bytes(d.hidden, taps,
-                                             rq::df_staging_rows(w, n, (tp ? rq::kTpPfChunks : 1) * rq::kPfC)) -
-                        rq::df_staging_bytes(d.hidden, taps, w);
+                    const uint32_t taps = uint32_t(dd.taps.size()), w = dd.max_window(),
+                                   call = (tp ? rq::kTpPfChunks : 1) * rq::kPfC;
+                    const size_t staged = rq::df_staging_bytes(d.hidden, taps, rq::df_staging_rows(w, n, call)) -
+                                          rq::df_staging_bytes(d.hidden, taps, rq::df_staging_rows(w, 1, call));
                     // the draft scratch at the batched pass's rows (four blocks, eight past four requests)
                     const uint32_t rows = rq::df_draft_rows(d, i4);
                     CHECK_EQ(rows, n > 4 ? 64u : 32u);

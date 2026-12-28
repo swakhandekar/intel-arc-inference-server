@@ -20,6 +20,7 @@
 #include "runtime/buffer_sizes.h"     // kKvPage, kv_pages
 #include "runtime/memory_plan.h"
 #include "runtime/prefill_chunks.h"   // kRestoreGrid, kGridMargin
+#include "runtime/tap_staging.h"
 #include "runtime/gpu_state.h"
 
 // Qwen3.8-Flash-Next's device memory as device-free arithmetic - the weights (the loader's
@@ -521,10 +522,13 @@ inline constexpr uint32_t kTpRows = 32;   // kernels::qwen4exp::kTpRows
 // lists): request r's rows at r x 4, as the 32-row list's.
 inline constexpr uint32_t kTpRows64 = 64;   // kernels::qwen4exp::kTpRows64
 // What a step over several requests' rows beside the drafter costs, ms at 4k (int8 KV, Qwen4-35B-A3B; the scheduler's
-// deal reads only their ratios): a row group's drafting runs in the drafter's batched passes (a pass takes runs while
+// deal reads only their ratios, and a server prices each list and pass at its figure here times what its own steps take
+// over it, cli::SlotsEngineT::served_price): a row group's drafting runs in the drafter's batched passes (a pass takes runs while
 // their blocks fit the drafter's rows, TapDrafter::draft_rows_max - 8, or the int4 drafter's 32: up to four blocks of
 // 8 rows), then the verify list its runs
-// take. The commits are left out (each request commits its kept rows whatever the list). Its fields:
+// take. The commits are left out (each request commits its kept rows whatever the list). Qwen4's 32- and 64-row lists
+// over five requests or more on tp, and its passes, are b70-serve's own rounds: sampled requests of a few hundred ids, a
+// list with all the round but the draft pass. Its fields:
 //   - list16: the 16-row list of two requests at 8 rows each, three at 4, four at 4; list84: three with one at 8 rows;
 //   - list8: two requests at 4 rows each in their 8-row list;
 //   - pass / pass16 / pass32: one batched draft pass whose blocks pack into one 8-row block (runtime::dflash::pack_rows),
@@ -539,10 +543,11 @@ inline constexpr uint32_t kTpRows64 = 64;   // kernels::qwen4exp::kTpRows64
 //     same cards (list32);
 //   - list32x1 / list32x2: beside the 32-row list the narrow ones over the same requests at 1 or 2 rows a request
 //     (narrow_stride; 8 and 16 rows), n five .. eight, two .. four extended down at 0.65 / 0.94 ms a request
-//     (tp 0.32 / 0.38, Flash-Next 0.60 / 0.79);
+//     (tp 0.32 / 0.38, Flash-Next 0.62 / 1.00);
 //   - list64x1 / list64x2: the same beside the 64-row list (16 and 32 rows), nine .. sixteen, two .. eight
-//     extended down at 0.31 / 0.35 ms a request (Flash-Next 0.54 / 0.61).
-// The narrow lists cost less than the 4-row ones at the same K, every id equal.
+//     extended down at 0.31 / 0.35 ms a request (Flash-Next 0.55 / 0.59).
+// The narrow lists cost less than the 4-row ones at the same K, every id equal. Flash-Next's are qwen4_dflash_rounds' at 4k;
+// its lists at 2 rows a request for eight and more are scaled from those of five to seven.
 struct RowsPrice {
   std::array<double, 3> list16;   // two, three, four requests
   double list84, list8, pass;
@@ -552,28 +557,31 @@ struct RowsPrice {
   std::array<double, kTpRows64 / kVerifyRows - 1> list64{};   // tp's 64-row list: two .. sixteen requests
   std::array<double, kTpRows / kVerifyRows - 1> list32x1{}, list32x2{};
   std::array<double, kTpRows64 / kVerifyRows - 1> list64x1{}, list64x2{};
+  double drafting = 0;   // once a step that drafts, whatever its passes (they run back to back); 0: in each pass
+  // measured for the deal: these prices alone say how many drafts a request verifies (BatchEngineIface::prices_alone)
+  bool deals_alone = false;
 };
-inline constexpr RowsPrice kRowsPriceOneCard{{16.39, 16.26, 17.41}, 17.14, 12.18, 1.30,
-                                             {6.90, 7.95, 8.93, 9.49, 9.80, 10.42, 11.00, 11.54},
-                                             {18.34, 19.56, 20.19, 22.91, 24.13, 25.45, 26.15}, 2.17, 1.62, {},
-                                             {11.85, 12.50, 13.15, 13.80, 14.79, 15.66, 15.75},
-                                             {14.26, 15.20, 16.14, 17.08, 18.43, 19.62, 19.89}};
+inline constexpr RowsPrice kRowsPriceOneCard{{16.03, 16.19, 16.31}, 16.57, 11.68, 1.09,
+                                             {6.73, 7.63, 8.61, 9.01, 9.37, 10.01, 10.63, 10.93},
+                                             {17.18, 18.32, 18.91, 21.56, 23.01, 23.99, 24.56}, 1.92, 1.35, {},
+                                             {11.38, 12.03, 12.68, 13.33, 14.16, 15.01, 14.98},
+                                             {13.20, 14.14, 15.08, 16.02, 17.18, 18.18, 18.27}};
 inline constexpr RowsPrice kRowsPriceTp{
-    {13.64, 13.53, 13.83}, 13.99, 9.39, 1.55, {5.23, 6.03, 6.80, 7.33, 7.82, 8.26, 8.59, 8.96},
-    {15.93, 16.99, 17.53, 18.87, 19.49, 20.32, 20.66}, 2.48, 1.83,
-    {24.21, 25.05, 25.60, 26.97, 27.61, 28.39, 28.76, 29.93, 30.48, 31.11, 31.52, 32.42, 32.83, 33.64, 33.83},
-    {9.37, 9.69, 10.01, 10.33, 10.80, 11.30, 11.28},
-    {12.84, 13.22, 13.60, 13.98, 14.60, 15.06, 15.11},
-    {12.84, 13.15, 13.46, 13.77, 14.08, 14.39, 14.70, 15.01, 15.55, 15.95, 16.40, 16.67, 16.86, 17.25, 17.15},
-    {16.97, 17.32, 17.67, 18.02, 18.37, 18.72, 19.07, 19.42, 19.89, 20.40, 20.70, 21.10, 21.41, 21.84, 21.89}};
+    {13.64, 13.53, 13.83}, 13.99, 9.39, 0.85, {5.23, 6.03, 6.80, 7.33, 7.82, 8.26, 8.59, 8.96},
+    {15.93, 16.99, 17.53, 17.77, 18.50, 19.27, 20.21}, 1.30, 1.00,
+    {24.21, 25.05, 25.60, 26.97, 27.61, 28.39, 28.76, 29.30, 29.76, 30.40, 31.10, 31.60, 32.00, 32.60, 33.30},
+    {9.00, 9.20, 9.40, 9.60, 9.95, 10.60, 11.10},
+    {12.84, 13.00, 13.20, 13.36, 13.70, 14.10, 14.86},
+    {12.84, 13.15, 13.46, 13.77, 14.08, 14.39, 14.60, 14.90, 15.10, 15.50, 16.00, 16.60, 17.30, 18.00, 18.60},
+    {16.97, 17.32, 17.67, 18.02, 18.37, 18.72, 19.07, 19.45, 19.60, 19.90, 20.10, 20.30, 21.10, 21.70, 22.20}, 0.70, true};
 inline constexpr RowsPrice kRowsPriceFlashNextTp{
-    {23.19, 22.55, 23.78}, 23.87, 16.13, 2.07, {8.98, 10.19, 11.12, 12.27, 12.90, 13.82, 14.60, 15.37},
-    {31.93, 33.00, 34.07, 35.14, 36.17, 37.46, 38.34}, 3.62, 2.44,
-    {50.69, 51.78, 52.87, 53.96, 55.05, 56.14, 57.23, 58.32, 59.33, 60.47, 61.41, 63.16, 64.04, 65.09, 65.96},
-    {15.32, 15.92, 16.52, 17.12, 18.01, 18.76, 18.92},
-    {20.57, 21.36, 22.15, 22.94, 23.73, 24.85, 25.32},
-    {20.74, 21.28, 21.82, 22.36, 22.90, 23.44, 23.98, 24.52, 25.38, 25.98, 26.33, 26.90, 27.56, 28.34, 28.30},
-    {31.75, 32.36, 32.97, 33.58, 34.19, 34.80, 35.41, 36.02, 36.65, 37.45, 37.98, 38.69, 39.31, 40.08, 40.27}};
+    {22.20, 22.36, 22.81}, 22.81, 15.69, 2.17, {8.76, 10.08, 11.10, 12.21, 12.90, 13.66, 14.41, 15.04},
+    {29.86, 30.93, 32.00, 33.07, 34.05, 35.39, 36.29}, 3.15, 2.51,
+    {49.84, 50.73, 51.63, 52.52, 53.42, 54.31, 55.21, 56.10, 57.13, 58.10, 58.72, 59.78, 60.70, 61.56, 62.36},
+    {14.74, 15.36, 15.98, 16.60, 17.49, 18.35, 18.46},
+    {19.08, 20.08, 21.08, 22.08, 22.94, 24.09, 24.48},
+    {19.89, 20.44, 20.99, 21.54, 22.09, 22.64, 23.19, 23.74, 24.58, 25.12, 25.53, 26.08, 26.77, 27.39, 27.47},
+    {30.70, 31.29, 31.88, 32.47, 33.06, 33.65, 34.24, 34.83, 35.44, 36.21, 36.73, 37.41, 38.01, 38.76, 38.94}, 0, true};
 // a tp engine's table: the model's own where there is one
 inline const RowsPrice& rows_price_tp(const model::Qwen4ExpDesc& d) {
   return d.name == "qwen3.8-flash-next" ? kRowsPriceFlashNextTp : kRowsPriceTp;
@@ -600,22 +608,23 @@ inline double rows_passes_price(const RowsPrice& p, const std::vector<uint32_t>&
     else
       *b -= k + 1;
   }
-  return rows > 0 ? ms + pass() : ms;
+  return rows > 0 ? ms + pass() + p.drafting : ms;
 }
 // One row group's step over runs of these drafts (call order): a lone run its own verify and draft pass; else the list
 // verify_row_widths gives them (two at 4 rows each their 8-row list where `two8`) and the drafter's passes. Infinity
-// where no list takes them.
+// where no list takes them. `made`, here and below: the drafts the passes made, where a step verifies fewer of them (a
+// pass that has run costs the same whatever is verified; 0 for a run it left out). Empty: `ks`.
 inline double rows_group_price(const RowsPrice& p, const std::vector<uint32_t>& ks, bool two8, bool one8,
-                               uint32_t cap) {
+                               uint32_t cap, const std::vector<uint32_t>& made = {}) {
   constexpr double none = std::numeric_limits<double>::infinity();
-  if (ks.size() == 1) return ks[0] < kDfRows ? p.own[ks[0]] + (ks[0] > 0 ? p.pass : 0.0) : none;
+  if (ks.size() == 1) return ks[0] < kDfRows ? p.own[ks[0]] + ((made.empty() ? ks : made)[0] > 0 ? p.pass + p.drafting : 0.0) : none;
   const std::vector<uint32_t> w = verify_row_widths(ks, two8, one8);
   if (w.empty()) return none;
   const bool wide = std::ranges::any_of(w, [](uint32_t x) { return x > kVerifyRows; });
   return (ks.size() == 2 && two8 && !wide ? p.list8
           : ks.size() == 3 && wide         ? p.list84
                                            : p.list16[ks.size() - 2]) +
-         rows_passes_price(p, ks, cap);
+         rows_passes_price(p, made.empty() ? ks : made, cap);
 }
 // The rows a request a spanning step takes (the 32- or 64-row list's, or beside it a narrow one over the same
 // requests): 1 where no request drafts, 2 where none drafts more than one, else kVerifyRows - the narrowest list that
@@ -647,31 +656,35 @@ inline constexpr uint32_t narrow_width(uint32_t n, uint32_t stride) {
 // tp's 32-row list's step (a step over both groups): the list at the count stepping (every run at most kMaxDraft
 // drafts; at `stride` rows a request the narrow list's) and the drafter's passes; infinity past them.
 inline double rows_list32_price(const RowsPrice& p, const std::vector<uint32_t>& ks, uint32_t cap,
-                                uint32_t stride = kVerifyRows) {
+                                uint32_t stride = kVerifyRows, const std::vector<uint32_t>& made = {}) {
   if (ks.size() < 2 || ks.size() > p.list32.size() + 1 ||
       std::ranges::any_of(ks, [](uint32_t k) { return k > kMaxDraft; }))
     return std::numeric_limits<double>::infinity();
   const auto& l = stride == 1 ? p.list32x1 : stride == 2 ? p.list32x2 : p.list32;
-  return l[ks.size() - 2] + rows_passes_price(p, ks, cap);
+  return l[ks.size() - 2] + rows_passes_price(p, made.empty() ? ks : made, cap);
 }
 // the same over tp's 64-row list (past 8 requests)
 inline double rows_list64_price(const RowsPrice& p, const std::vector<uint32_t>& ks, uint32_t cap,
-                                uint32_t stride = kVerifyRows) {
+                                uint32_t stride = kVerifyRows, const std::vector<uint32_t>& made = {}) {
   if (ks.size() < 2 || ks.size() > p.list64.size() + 1 ||
       std::ranges::any_of(ks, [](uint32_t k) { return k > kMaxDraft; }))
     return std::numeric_limits<double>::infinity();
   const auto& l = stride == 1 ? p.list64x1 : stride == 2 ? p.list64x2 : p.list64;
-  return l[ks.size() - 2] + rows_passes_price(p, ks, cap);
+  return l[ks.size() - 2] + rows_passes_price(p, made.empty() ? ks : made, cap);
 }
 // A step over runs in row groups (run i in group[i]; each group's built lists in `two8` / `one8`): each group's price,
 // the groups one after the other.
 inline double rows_step_price(const RowsPrice& p, const std::vector<uint32_t>& group, const std::vector<uint32_t>& ks,
-                              const std::array<bool, 2>& two8, const std::array<bool, 2>& one8, uint32_t cap) {
-  std::array<std::vector<uint32_t>, 2> part;
-  for (size_t i = 0; i < ks.size(); ++i) part[group[i]].push_back(ks[i]);
+                              const std::array<bool, 2>& two8, const std::array<bool, 2>& one8, uint32_t cap,
+                              const std::vector<uint32_t>& made = {}) {
+  std::array<std::vector<uint32_t>, 2> part, drafted;
+  for (size_t i = 0; i < ks.size(); ++i) {
+    part[group[i]].push_back(ks[i]);
+    if (!made.empty()) drafted[group[i]].push_back(made[i]);
+  }
   double ms = 0;
   for (uint32_t g = 0; g < 2; ++g)
-    if (!part[g].empty()) ms += rows_group_price(p, part[g], two8[g], one8[g], cap);
+    if (!part[g].empty()) ms += rows_group_price(p, part[g], two8[g], one8[g], cap, drafted[g]);
   return ms;
 }
 // tp's row lists beside the drafter as a step's routing sees them (Qwen4ExpTpEngine::build_rows): up to 4 requests one
@@ -718,15 +731,17 @@ struct TpRowsRoute {
   // a step over `slots` at drafts `ks` (call order): rows_list64_price / rows_list32_price on a spanning list, else each
   // row group's passes and list one after the other (rows_step_price); the drafter's passes at most `cap` rows
   double price(const RowsPrice& p, const std::vector<uint32_t>& slots, const std::vector<uint32_t>& ks,
-               uint32_t cap) const {
+               uint32_t cap, const std::vector<uint32_t>& made = {}) const {
     if (spans(slots)) {
       if (const uint32_t s = stride(ks); s < kVerifyRows)
-        return narrow_deep(slots) ? rows_list64_price(p, ks, cap, s) : rows_list32_price(p, ks, cap, s);
-      return all_width(slots) == kTpRows64 ? rows_list64_price(p, ks, cap) : rows_list32_price(p, ks, cap);
+        return narrow_deep(slots) ? rows_list64_price(p, ks, cap, s, made)
+                                  : rows_list32_price(p, ks, cap, s, made);
+      return all_width(slots) == kTpRows64 ? rows_list64_price(p, ks, cap, kVerifyRows, made)
+                                            : rows_list32_price(p, ks, cap, kVerifyRows, made);
     }
     std::vector<uint32_t> group;
     for (uint32_t s : slots) group.push_back(verify_of(s));
-    return rows_step_price(p, group, ks, two8, one8, cap);
+    return rows_step_price(p, group, ks, two8, one8, cap, made);
   }
 };
 // `pre_fc_norm_hidden`: vLLM's single RMS over the 4 x 2560 values (the only form).
@@ -1019,13 +1034,10 @@ size_t dflash_seqs_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uin
 inline size_t df_staging_bytes(uint32_t hidden, uint32_t taps, uint32_t window) {
   return (size_t(window) + 256) * taps * hidden * 2;
 }
-// the staging's rows (df_staging_bytes' `window`): the drafter's window; beside several requests the rows of one
-// prefill_runs call, staged run after run: each run's rows inside the window of its snapshot point (its end without
-// one) and on to its end, which the grid point lies less than kRestoreGrid + kGridMargin rows before - at most the
-// call's rows (`call_rows`: one card a pass, tp kTpPfChunks)
+// the staging's rows (df_staging_bytes' `window`) for a call of up to `seqs` requests: the grid point lies less than
+// kRestoreGrid + kGridMargin rows before a prompt's end (`call_rows`: one card a pass, tp kTpPfChunks)
 inline uint32_t df_staging_rows(uint32_t window, uint32_t seqs, uint32_t call_rows) {
-  const uint64_t run = uint64_t(window) + kRestoreGrid + kGridMargin;
-  return seqs < 2 ? window : uint32_t(std::max<uint64_t>(window, std::min<uint64_t>(seqs * run, call_rows)));
+  return std::max(window, most_staged_taps(window, seqs, kRestoreGrid + kGridMargin, call_rows));
 }
 
 // --- the planner ---------------------------------------------------------------------------------------
@@ -1245,6 +1257,8 @@ tp::Layout tp_moe_layout(const model::Qwen4ExpDesc& one);
 // below). Four, not two: the read ahead copies a layer's host experts once for all the chunks in flight, and the one
 // copy engine carries those copies and every crossing; each copy serves 8192 rows. ~130 MB a chunk a card.
 inline constexpr uint32_t kTpPfChunks = 4;
+// the runs of those walks, a Control each: the last walk's second is the prompt's grid tail (Qwen4ExpTpEngine::prefill)
+inline constexpr uint32_t kTpPfRuns = kTpPfChunks + 1;
 // The passes of several requests' prompt runs in one call (Qwen4ExpTpEngine::prefill_runs): the runs in order, each
 // pass up to `cap` rows. A run that does not fit the pass it starts in splits at the last multiple of kGdnChunk
 // positions that does, its rest leading the next pass - the gated delta rule's sub-chunks count from a part's first

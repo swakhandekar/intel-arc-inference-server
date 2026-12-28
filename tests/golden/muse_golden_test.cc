@@ -269,8 +269,8 @@ int run(Engine& eng, const Run& a) {
     CHECK(ran_pf);
     if (a.w4a8) CHECK(launched.count("muse_pf_gemm_w4a8_RG8:muse_pf_gemm_w4a8") == 1);
   } else {
-    CHECK(launched.count(a.tp ? "muse_attn_M1_T512_Q16KV1_F:muse_attn_decode"
-                              : "muse_attn_M1_T256_Q32KV2_F:muse_attn_decode") == 1);
+    CHECK(launched.count(a.tp ? "muse_attn_M1_T128_Q16KV1_F:muse_attn_decode"
+                              : "muse_attn_M1_T128_Q32KV2_F:muse_attn_decode") == 1);
   }
 
   std::printf("  %s%s, %u generated rows: exact=%u, min logit cos=%.6f; mean KL %.4f (the twin's %.4f, the spread run's "

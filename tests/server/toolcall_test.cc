@@ -177,6 +177,62 @@ void case_value_quotes_calls() {
   CHECK(c.content.empty());
 }
 
+void case_value_quotes_parameters() {
+  const auto edit = [](const std::string& old_text, const std::string& new_text, const std::string& more = "") {
+    return "<tool_call>\n<function=edit>\n<parameter=filePath>\n/w/a.md\n</parameter>\n<parameter=oldString>\n" + old_text +
+           "\n</parameter>\n" + more + "<parameter=newString>\n" + new_text + "\n</parameter>\n</function>\n</tool_call>";
+  };
+  const auto args = [](const ParsedOutput& p) {
+    CHECK_EQ(p.tool_calls.size(), 1U);
+    CHECK(p.content.empty());
+    return json(p.tool_calls.at(0).arguments);
+  };
+  // a value that quotes parameters, tags and all - one, two lines of them, names the tool has, text around them - is
+  // that value: none of the quoted ones becomes a parameter of the call
+  const std::string one = "<parameter=a>\n1\n</parameter>";
+  const std::string two = one + "\n<parameter=b>\n2\n</parameter>";
+  const std::string own = "<parameter=filePath>\n/q\n</parameter>\n<parameter=newString>\ny\n</parameter>";
+  for (const std::string& value : {one, two, own, "see:\n" + two + "\nend", two + "\n" + two}) {
+    CHECK(args(parse_checked(edit(value, "x"), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"newString", "x"}}));
+    CHECK(args(parse_checked(edit("x", value), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", "x"}, {"newString", value}}));
+    CHECK(args(parse_checked(edit(value, value), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"newString", value}}));
+  }
+  // a parameter the tool does not have, after a file's content and after a quoted pair: a parameter of the call
+  for (const std::string& value : {std::string("int main() {\n  return 0;\n}"), two}) {
+    CHECK(args(parse_checked(edit(value, "x", "<parameter=mode>\n7\n</parameter>\n"), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"mode", 7}, {"newString", "x"}}));
+  }
+  // an opening alone, a close alone: the value up to the first close that the call goes on after
+  for (const std::string& value : {std::string("the <parameter=a> tag"), std::string("the </parameter> tag"),
+                                   std::string("</parameter> then <parameter=a>")}) {
+    CHECK(args(parse_checked(edit(value, "x"), false, kTools)) ==
+          json({{"filePath", "/w/a.md"}, {"oldString", value}, {"newString", "x"}}));
+  }
+  // a strict tool's value ends at the first close the call goes on after, as its grammar writes it
+  json strict = kTools;
+  strict[1]["function"]["strict"] = true;
+  const ParsedOutput s = parse_checked(edit(two, "x"), false, strict);
+  CHECK_EQ(s.tool_calls.size(), 1U);
+  CHECK_EQ(s.tool_calls[0].arguments.at("oldString"), std::string("<parameter=a>\n1"));
+  // ... and so do its values that the grammar allows: an opening alone in one, a close inside a line in a later one
+  const std::string lone = "the <parameter=a> tag", inside = "a </parameter> inside a line";
+  CHECK(args(parse_checked(edit(lone, inside), false, strict)) ==
+        json({{"filePath", "/w/a.md"}, {"oldString", lone}, {"newString", inside}}));
+  // cut inside the quoted lines: no call
+  const std::string whole = edit(two, "x");
+  const ParsedOutput c = parse_checked(whole.substr(0, whole.find("<parameter=b>") + 16), false, kTools);
+  CHECK(c.tool_calls.empty());
+  CHECK(c.content.empty());
+  // the same call where the reasoning was left open
+  OutputStream open(true, kTools);
+  const ParsedOutput r = server::fold_output(open, "plan\n" + edit(two, "x"));
+  CHECK_EQ(r.reasoning, std::string("plan"));
+  CHECK(args(r) == json({{"filePath", "/w/a.md"}, {"oldString", two}, {"newString", "x"}}));
+}
+
 void case_reasoning_mentions_tags() {
   // reasoning is never parsed for calls.
   const std::string text =
@@ -442,6 +498,7 @@ int main(int argc, char** argv) {
   case_golden(argv[1], argv[2]);
   case_value_with_tags();
   case_value_quotes_calls();
+  case_value_quotes_parameters();
   case_reasoning_mentions_tags();
   case_open_thinking();
   case_truncated();
@@ -449,6 +506,6 @@ int main(int argc, char** argv) {
   case_no_tools();
   case_thinking_off();
   case_request_without_tools();
-  std::printf("toolcall_test OK: 10 cases\n");
+  std::printf("toolcall_test OK: 11 cases\n");
   return 0;
 }

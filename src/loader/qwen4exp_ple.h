@@ -84,7 +84,8 @@ bool q4_host_fits(size_t pinned_bytes, size_t mem_available);
 // The PLE table's pinned host bytes: the whole table, or under --n-gram-location ssd its scales and the reader's row cache.
 size_t q4_ple_pinned_bytes(const Q4PleHost& h, bool ssd);
 void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_bytes, size_t mem_available);
-// MemAvailable from /proc/meminfo in bytes; 0 when unreadable (not Linux).
+// The host memory the process may still take (common/host_memory.h: MemAvailable, less under a cgroup limit) in bytes; 0
+// when unknown.
 size_t q4_mem_available();
 
 // "<snapshot>/ple-int8/" (shipped inside our model repo), else "<snapshot>-ple-int8/" (the snapshot path without its

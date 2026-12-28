@@ -96,10 +96,13 @@ void TpEngine::send_part(l0::CmdList& copy, const PrefillBuffers& s, const Prefi
               size_t(rows) * kScales * sizeof(float));
 }
 
-uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
+uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap, bool head, uint32_t reach,
+                           const PromptWalk* over) {
   // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
   contract_assert(std::ranges::all_of(ids, [](uint32_t id) { return id < D::vocab; }));
   cap = std::min(cap, chunk_rows(ids.size()));
+  if (over && over->rows != 0) cap = std::min(cap, over->rows / 2);   // two chunks in flight
+  const bool hooked = over ? bool(over->at) : bool(block_hook_);
   const uint32_t base = position(), end = base + uint32_t(ids.size());
   prepare(end, "prefill");
   std::array<uint32_t*, 2> staging{};
@@ -108,7 +111,8 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     staging[r] = static_cast<uint32_t*>(e.buffers_.prefill.ids->ptr());
     std::copy(ids.begin(), ids.end(), staging[r]);
     e.written_ = std::max(e.written_, end);
-    e.prefill_end_ = end;   // the DFlash 2 drafter's in-window rows
+    e.prefill_end_ = over ? reach : std::max(end, reach);   // the DFlash 2 drafter's in-window rows
+    e.empty_rings(base, e.prefill_end_);
     e.ctrl_->pos = end - 1;
     e.ctrl_->n_active = 1;
   }
@@ -126,10 +130,10 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   const auto start = std::chrono::steady_clock::now();
   // With the prefix cache's hook every chunk ends at a snapshot point or the prompt's end (Engine::prefill's rule).
   std::vector<PrefillChunk> chunks;
-  if (block_hook_) {
+  if (hooked) {
     for (uint32_t pos = base; pos < end;) {
       const uint32_t rows = prefill_chunk_rows(pos, end - pos, cap, true, kBlock, /*wide_stride=*/true,
-                                               /*tail=*/0, /*grid=*/!prefill_part_);
+                                               /*tail=*/0, /*grid=*/!over || over->to_end);
       chunks.push_back({pos, rows, lead().desc_.visits});
       pos += rows;
     }
@@ -138,16 +142,16 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   }
   const auto n = uint32_t(chunks.size());
   std::vector<int> hook_of(n, -1);   // the chunk's mid-prompt snapshot point (a block end or the grid point), by its index
-  std::vector<uint32_t> hooked;
+  std::vector<uint32_t> points;
   for (uint32_t j = 0; j < n; ++j) {
     const uint32_t at = chunks[j].position + chunks[j].rows;
-    if (block_hook_ && at < end && prefill_hook_point(at, end, kBlock)) {
-      hook_of[j] = int(hooked.size());
-      hooked.push_back(at);
+    if (hooked && at < end && prefill_hook_point(at, end, kBlock)) {
+      hook_of[j] = int(points.size());
+      points.push_back(at);
     }
   }
   // Events: ready / sent / sent late (Engine::Crossing::late) a crossing and card, then each card's `shadowed` a hook.
-  const uint32_t events = 6 * kCrossings * n + 2 * uint32_t(hooked.size());
+  const uint32_t events = 6 * kCrossings * n + 2 * uint32_t(points.size());
   Engine& e0 = lead();
   if (!chunk_events_ || chunk_events_->size() < events) {
     chunk_events_ = std::make_unique<l0::SyncEventPool>(
@@ -174,6 +178,13 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
         if (l) idle = l->host_synchronize(prefill_timeout_ns_) && idle;
     return idle;
   };
+  // every list ended by itself: a unit in flight waits only for rows whose send is recorded too
+  const auto at_rest = [&] {   // the first list that runs out of time ends the wait: the events are released next
+    for (uint32_t r = 0; r < 2; ++r)
+      for (l0::CmdList* l : {compute_[r].get(), copy_[r].get(), cards_[r]->kv_store_.get()})
+        if (l && !l->host_synchronize(prefill_timeout_ns_)) return false;
+    return true;
+  };
 
   // Each chunk's walk on each card, its units recorded so far, the crossing its last unit left.
   struct Lane {
@@ -185,7 +196,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   std::vector<Lane> lanes;
   lanes.reserve(n);
   for (uint32_t j = 0; j < n; ++j) {
-    const bool last = j + 1 == n;
+    const bool last = head && j + 1 == n;
     std::array<Engine::PrefillWalk, 2> walk{
         cards_[0]->prefill_walk(chunks[j], staging[0] + (chunks[j].position - base), last,
                                 j % 2 ? cards_[0]->buffers_.prefill_b : cards_[0]->buffers_.prefill),
@@ -198,25 +209,19 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     const uint32_t h = stored++;
     if (!pool.host_wait(shadowed(h, 0), prefill_timeout_ns_) || !pool.host_wait(shadowed(h, 1), prefill_timeout_ns_)) {
       drain();
-      fail("the prompt chunk ending at " + std::to_string(hooked[h]) + " did not finish");
+      fail("the prompt chunk ending at " + std::to_string(points[h]) + " did not finish");
     }
     shadow_ = int(h % 2);
-    shadow_pos_ = hooked[h];
-    for (auto& e : cards_) e->committed_ = hooked[h];   // what the hook stores
+    shadow_pos_ = points[h];
+    for (auto& e : cards_) e->committed_ = points[h];   // what the hook stores
     overlap_kv_ = true;
     try {
-      block_hook_(hooked[h], hooked[h] % kBlock == 0);
+      if (over) over->at(points[h]);
+      else block_hook_(points[h], points[h] % kBlock == 0);
     } catch (...) {
       shadow_ = -1;
       overlap_kv_ = false;
-      // The chunks past the snapshot point ran on over the request's rings and histories: its state is lost. Once both
-      // cards are idle no crossing is open (the steps' counters are not the prompt pass's): the engine goes on.
-      lost_[selected()] = true;
-      if (!drain()) {
-        broken_ = true;
-        lost_.assign(slots(), true);
-      }
-      throw;
+      throw;   // the walk's catch settles both cards: the chunks past the snapshot point ran on
     }
     shadow_ = -1;
     overlap_kv_ = false;
@@ -238,6 +243,8 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     if (hook >= 0 && ended == 0)   // its first shadow copy follows: shadow hook % 2 must be stored
       while (stored + 2 <= uint32_t(hook)) store();
     for (uint32_t r = 0; r < 2; ++r) {
+      if (!walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+        throw std::runtime_error("Inkling tp: the walk stopped (throw_in_walk)");
       Engine& e = *cards_[r];
       auto& list = *compute_[r];
       auto& walk = lane.walk[r];
@@ -258,6 +265,8 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
           for (const auto& [first, rows] : sum_ranges(x, r)) add_parts(r, e, list, *walk.s, c % 2, x.sum, first, rows);
         }
       }
+      if (walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+        throw std::runtime_error("Inkling tp: the walk stopped (throw_in_walk)");
       const auto crossing = e.record_prefill_part(list, walk);
       // The visit whose all-reduce this unit began with just ended (its experts' convolution and commit): its state
       // slots into the block end's shadow; after the last unit, the last visit's and the drafter's.
@@ -312,35 +321,56 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     }
     lane.done = lane.walk[0].done;
   };
-  // The leading chunk and the one behind it; the next chunk takes the leader's lane once the leader is done.
-  uint32_t lead_j = 0, lag_j = 1;
-  while (lead_j < n) {
-    Lane& lead_lane = lanes[lead_j];
-    if (!lead_lane.done) unit(lead_j);
-    if (lag_j < n) {
-      Lane& lag = lanes[lag_j];
-      // every visit its next unit reaches committed by the leader first (caches, rings, histories): its own, and on a
-      // chunk too short to split its glue rows, past its experts' all-reduce, the next visit too - that unit runs on
-      // through the next visit's attention (a split chunk stops at the next visit's gather). A split leader's visit
-      // count moves on at that gather, before the visit's keys: a 52-row tail behind an 832-row chunk read the keys
-      // and histories of a visit the leader had not written (9,076 ids, the last 52 rows' caches differed)
-      const auto& w = lag.walk[0];
-      const size_t reach = w.visit + (w.phase == 2 && Engine::tp_split_rows(w.chunk.rows) == 0 ? 1 : 0);
-      if (!lag.done && (lead_lane.done || reach < lead_lane.walk[0].visit)) unit(lag_j);
+  // Whatever leaves the walk (a kernel binary missing at its first use, a refused append, a wait that ran out, the
+  // hook's stop) leaves chunks in flight over the request's rings and histories: its state is lost, and every list is
+  // waited for before the error goes on. Once both cards are idle no crossing is open (the steps' counters are not the
+  // prompt pass's) and the other requests go on; lists that did not end are waited for again before the next call.
+  uint32_t run = n;   // the chunks that run: fewer once the walk is stopped
+  try {
+    // The leading chunk and the one behind it; the next chunk takes the leader's lane once the leader is done.
+    uint32_t lead_j = 0, lag_j = 1;
+    while (lead_j < run) {
+      Lane& lead_lane = lanes[lead_j];
+      if (!lead_lane.done) unit(lead_j);
+      if (lag_j < run) {
+        Lane& lag = lanes[lag_j];
+        // every visit its next unit reaches committed by the leader first (caches, rings, histories): its own, and on a
+        // chunk too short to split its glue rows, past its experts' all-reduce, the next visit too - that unit runs on
+        // through the next visit's attention (a split chunk stops at the next visit's gather). A split leader's visit
+        // count moves on at that gather, before the visit's keys: a 52-row tail behind an 832-row chunk read the keys
+        // and histories of a visit the leader had not written (9,076 ids, the last 52 rows' caches differed)
+        const auto& w = lag.walk[0];
+        const size_t reach = w.visit + (w.phase == 2 && Engine::tp_split_rows(w.chunk.rows) == 0 ? 1 : 0);
+        if (!lag.done && (lead_lane.done || reach < lead_lane.walk[0].visit)) unit(lag_j);
+      }
+      if (lead_lane.done) {
+        lead_j = lag_j;
+        lag_j = lag_j + 1;
+        if (over && run == n && lead_j < n && over->stop()) run = lanes[lead_j].units != 0 ? lag_j : lead_j;
+      }
     }
-    if (lead_lane.done) {
-      lead_j = lag_j;
-      lag_j = lag_j + 1;
+    while (stored < points.size() && points[stored] <= chunks[run - 1].position + chunks[run - 1].rows) store();
+    for (uint32_t r = 0; r < 2; ++r)
+      if (!compute_[r]->host_synchronize(prefill_timeout_ns_) || !copy_[r]->host_synchronize(prefill_timeout_ns_)) {
+        drain();
+        fail("the prompt pass did not finish within " + std::to_string(prefill_timeout_ns_ / 1000000) + " ms");
+      }
+    for (auto& e : cards_)
+      if (e->kv_store_) e->kv_store_->host_synchronize();   // the mid-prompt KV stores, beside the chunks after them
+  } catch (...) {
+    shadow_ = -1;
+    overlap_kv_ = false;
+    lost_[selected()] = true;
+    bool idle = false;
+    try {   // the lists end by themselves; the events are released only for one that does not
+      idle = at_rest() || drain();
+    } catch (...) {
     }
+    if (!idle) broken_ = true;
+    for (uint32_t r = 0; idle && r < 2; ++r)
+      while (cards_[r]->kernels_.size() > first[r]) cards_[r]->kernels_.pop_back();
+    throw;
   }
-  while (stored < hooked.size()) store();
-  for (uint32_t r = 0; r < 2; ++r)
-    if (!compute_[r]->host_synchronize(prefill_timeout_ns_) || !copy_[r]->host_synchronize(prefill_timeout_ns_)) {
-      drain();
-      fail("the prompt pass did not finish within " + std::to_string(prefill_timeout_ns_ / 1000000) + " ms");
-    }
-  for (auto& e : cards_)
-    if (e->kv_store_) e->kv_store_->host_synchronize();   // the mid-prompt KV stores, beside the chunks after them
   const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   for (uint32_t r = 0; r < 2; ++r)
     if (cards_[r]->profile_pool_)
@@ -348,8 +378,14 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
           "tp card " + std::to_string(r) + " prompt profile: " + std::to_string(ids.size()) + " ids", wall);
   for (uint32_t r = 0; r < 2; ++r)
     while (cards_[r]->kernels_.size() > first[r]) cards_[r]->kernels_.pop_back();
-  set_position(end, 0);
-  prefill_logits_ = true;
+  const uint32_t at = chunks[run - 1].position + chunks[run - 1].rows;   // `end`, or where the walk was stopped
+  if (run < n) head = false;
+  set_position(at, 0);
+  prefill_logits_ = head;
+  if (!head) {
+    for (auto& e : cards_) e->ctrl_->pos = at;
+    return 0;
+  }
   if (lead().ctrl_->out_token[0] != cards_[1]->ctrl_->out_token[0])
     fail("the two cards' first ids differ after the prompt pass");
   if (block_hook_) block_hook_(end, end % kBlock == 0);   // the prompt's end: its first id chosen
@@ -358,57 +394,49 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
 
 void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t pass_cap) {
   auto bad = [](const std::string& what) { throw std::runtime_error("inkling2::TpEngine::prefill_runs: " + what); };
-  if (runs.empty() || runs.size() > slots()) bad(std::to_string(runs.size()) + " runs");
+  const uint32_t lane_cap = chunk_rows(prefill_rows_);
+  std::vector<CallRun> in;
+  for (const Engine::PrefillRunIn& r : runs) {
+    if (r.slot < slots()) select(r.slot);
+    in.push_back({r.slot, position(), r.n, 0});
+  }
+  if (const std::string why = call_error(in, call_rules(slots(), lane_cap), max_len()); !why.empty()) bad(why);
   if (pass_heads_.size() != slots()) pass_heads_.assign(slots(), PassHead{});
   if (runs.size() == 1) {   // one request: prefill() of its ids (its head in the walk)
     const Engine::PrefillRunIn& r = runs[0];
     select(r.slot);
-    const uint32_t first = prefill({r.ids, r.n}, pass_cap != 0 ? std::min(pass_cap, prefill_rows_) : prefill_rows_);
-    pass_heads_[r.slot] = r.last ? PassHead{position(), 0, UINT32_MAX, first, true} : PassHead{};
+    const uint32_t end = position() + r.n;
+    const uint32_t first = prefill({r.ids, r.n}, pass_cap != 0 ? std::min(pass_cap, prefill_rows_) : prefill_rows_,
+                                   r.last, r.reach, r.walk);
+    pass_heads_[r.slot] = r.last && position() == end ? PassHead{end, 0, UINT32_MAX, first, true} : PassHead{};
     return;
   }
   if (block_hook_) bad("a block hook is set");
-  const uint32_t lane_cap = chunk_rows(prefill_rows_);
   // each run's rows into chunk A in order (the one that does not fit split on the 64-grid), the rest into chunk B
-  struct Part {
-    size_t k;
-    uint32_t pos, rows, row0;
-  };
+  using Part = CallPart;
   std::array<std::vector<Part>, 2> parts;
   std::vector<uint32_t> base(runs.size());
-  uint32_t fill[2] = {0, 0};
   for (size_t k = 0; k < runs.size(); ++k) {   // every run checked and placed before any takes pages
     const Engine::PrefillRunIn& r = runs[k];
-    if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
     need_state(r.slot);
-    for (size_t j = 0; j < k; ++j)
-      if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
     select(r.slot);
-    if (pending() != 0 || size_t(r.n) > max_len() - position()) bad("slot " + std::to_string(r.slot) + " has no room");
+    if (pending() != 0) bad("request " + std::to_string(r.slot) + "'s last step is not committed");
     // TODO(gcc17): GCC 16.2 drops a lone contract_assert in a loop body; recheck and go back to the plain form
     contract_assert(std::all_of(r.ids, r.ids + r.n, [](uint32_t id) { return id < D::vocab; }));
     base[k] = position();
-    uint32_t pos = base[k], left = r.n;
-    uint32_t a = std::min(left, (pass_cap != 0 ? std::min(pass_cap, lane_cap) : lane_cap) - fill[0]);
-    if (a < left) a = a / 64 * 64;
-    if (a) {
-      parts[0].push_back({k, pos, a, fill[0]});
-      fill[0] += a;
-      pos += a;
-      left -= a;
-    }
-    if (left) {
-      if (fill[1] + left > lane_cap) bad("the runs do not fit two chunks of " + std::to_string(lane_cap) + " rows");
-      parts[1].push_back({k, pos, left, fill[1]});
-      fill[1] += left;
-    }
   }
+  if (!two_passes(in, lane_cap, pass_cap, parts)) bad("the runs do not fit two chunks of " + std::to_string(lane_cap) + " rows");
   for (size_t k = 0; k < runs.size(); ++k) {
     select(runs[k].slot);
     prepare(base[k] + runs[k].n, "prefill");
-    for (auto& e : cards_) e->written_ = std::max(e->written_, base[k] + runs[k].n);
+    for (auto& e : cards_) {
+      e->written_ = std::max(e->written_, base[k] + runs[k].n);
+      e->empty_rings(base[k], std::max(base[k] + runs[k].n, runs[k].reach));
+    }
   }
   const uint32_t n = parts[1].empty() ? 1 : 2;
+  std::array<uint32_t, 2> fill{};   // the chunks' rows
+  for (uint32_t j = 0; j < n; ++j) fill[j] = parts[j].back().row0 + parts[j].back().rows;
   std::array<uint32_t*, 2> staging{};
   std::array<std::vector<std::vector<Engine::PassRun>>, 2> pass;   // [card][chunk]
   for (uint32_t r = 0; r < 2; ++r) {
@@ -423,7 +451,8 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
         std::copy(runs[t.k].ids + (t.pos - base[t.k]), runs[t.k].ids + (t.pos - base[t.k]) + t.rows,
                   staging[r] + j * fill[0] + t.row0);
         pass[r][j].push_back(
-            {t.row0, t.rows, t.pos, base[t.k] + runs[t.k].n, cards_[r]->view_, cards_[r]->media_.get()});
+            {t.row0, t.rows, t.pos, std::max(base[t.k] + runs[t.k].n, runs[t.k].reach), cards_[r]->view_,
+             cards_[r]->media_.get()});
       }
     }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};
@@ -450,13 +479,22 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
     if (!compute_[r]) compute_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_async(cards_[r]->ctx_));
     if (!copy_[r]) copy_[r] = std::make_unique<l0::CmdList>(l0::CmdList::immediate_copy(cards_[r]->ctx_));
   }
+  // release every list waiting on an event that will not come; true when every list ended
   const auto drain = [&] {
     for (uint32_t i = 0; i < events; ++i) pool.host_signal(i);
-    pool.release_arrivals(prefill_timeout_ns_);
+    bool idle = pool.release_arrivals(prefill_timeout_ns_);
     for (uint32_t r = 0; r < 2; ++r) {
-      compute_[r]->host_synchronize(prefill_timeout_ns_);
-      copy_[r]->host_synchronize(prefill_timeout_ns_);
+      idle = compute_[r]->host_synchronize(prefill_timeout_ns_) && idle;
+      idle = copy_[r]->host_synchronize(prefill_timeout_ns_) && idle;
     }
+    return idle;
+  };
+  // every list ended by itself: a unit in flight waits only for rows whose send is recorded too
+  const auto at_rest = [&] {   // the first list that runs out of time ends the wait: the events are released next
+    for (uint32_t r = 0; r < 2; ++r)
+      for (l0::CmdList* l : {compute_[r].get(), copy_[r].get()})
+        if (!l->host_synchronize(prefill_timeout_ns_)) return false;
+    return true;
   };
   struct Lane {
     std::array<Engine::PrefillWalk, 2> walk;
@@ -482,6 +520,8 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
     Lane& lane = lanes[j];
     const uint32_t u = lane.units++;
     for (uint32_t r = 0; r < 2; ++r) {
+      if (!walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+        throw std::runtime_error("Inkling tp: the walk stopped (throw_in_walk)");
       Engine& e = *cards_[r];
       auto& list = *compute_[r];
       auto& walk = lane.walk[r];
@@ -499,6 +539,8 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
         e.view_ = pass[r][j][0].view;
         e.prefill_end_ = pass[r][j][0].end;
       }
+      if (walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+        throw std::runtime_error("Inkling tp: the walk stopped (throw_in_walk)");
       const auto crossing = e.record_prefill_part(list, walk);
       e.view_ = saved;
       e.prefill_end_ = saved_end;
@@ -519,24 +561,45 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs, uint32_t
     }
     lane.done = lane.walk[0].done;
   };
-  uint32_t lead_j = 0, lag_j = 1;
-  while (lead_j < n) {
-    Lane& lead_lane = lanes[lead_j];
-    if (!lead_lane.done) unit(lead_j);
-    if (lag_j < n) {
-      Lane& lag = lanes[lag_j];
-      if (!lag.done && (lead_lane.done || lag.walk[0].visit < lead_lane.walk[0].visit)) unit(lag_j);
+  // Whatever leaves the walk leaves chunks in flight over every run's request: their state is lost, each card's view
+  // goes back to the selected request's, and every list is waited for before the error goes on.
+  const std::array<Engine::View, 2> views{cards_[0]->view_, cards_[1]->view_};
+  const std::array<uint32_t, 2> ends{cards_[0]->prefill_end_, cards_[1]->prefill_end_};
+  try {
+    uint32_t lead_j = 0, lag_j = 1;
+    while (lead_j < n) {
+      Lane& lead_lane = lanes[lead_j];
+      if (!lead_lane.done) unit(lead_j);
+      if (lag_j < n) {
+        Lane& lag = lanes[lag_j];
+        if (!lag.done && (lead_lane.done || lag.walk[0].visit < lead_lane.walk[0].visit)) unit(lag_j);
+      }
+      if (lead_lane.done) {
+        lead_j = lag_j;
+        lag_j = lag_j + 1;
+      }
     }
-    if (lead_lane.done) {
-      lead_j = lag_j;
-      lag_j = lag_j + 1;
+    for (uint32_t r = 0; r < 2; ++r)
+      if (!compute_[r]->host_synchronize(prefill_timeout_ns_) || !copy_[r]->host_synchronize(prefill_timeout_ns_)) {
+        drain();
+        fail("the prompt pass did not finish within " + std::to_string(prefill_timeout_ns_ / 1000000) + " ms");
+      }
+  } catch (...) {
+    for (uint32_t r = 0; r < 2; ++r) {
+      cards_[r]->view_ = views[r];
+      cards_[r]->prefill_end_ = ends[r];
     }
+    for (const Engine::PrefillRunIn& r : runs) lost_[r.slot] = true;
+    bool idle = false;
+    try {   // the lists end by themselves; the events are released only for one that does not
+      idle = at_rest() || drain();
+    } catch (...) {
+    }
+    if (!idle) broken_ = true;
+    for (uint32_t r = 0; idle && r < 2; ++r)
+      while (cards_[r]->kernels_.size() > first[r]) cards_[r]->kernels_.pop_back();
+    throw;
   }
-  for (uint32_t r = 0; r < 2; ++r)
-    if (!compute_[r]->host_synchronize(prefill_timeout_ns_) || !copy_[r]->host_synchronize(prefill_timeout_ns_)) {
-      drain();
-      fail("the prompt pass did not finish within " + std::to_string(prefill_timeout_ns_ / 1000000) + " ms");
-    }
   for (uint32_t r = 0; r < 2; ++r)
     while (cards_[r]->kernels_.size() > first[r]) cards_[r]->kernels_.pop_back();
   // each request at its end; an ending request's head row (its last part's chunk and row)

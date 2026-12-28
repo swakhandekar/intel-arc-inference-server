@@ -1,10 +1,11 @@
 // Host-only planner test for Muse Glimmer 1.5 (runtime/muse/muse_sizes.h):
-// covers every supported prefill backend (l0 bf16, l0-int8 W4A8), default (--max-len auto) and largest context
-// (trained_max_len = 1,048,576), tight-VRAM capacities, refusal messages, and vision headroom; --max-len auto's rule
-// and the l0 pass's weight copies on one card and two with 1 to 8 requests; and the drafter's staging of a prompt
-// pass's tapped rows over every way a prompt is cut.
+// the global layers' page pool and the l0 pass's weight copies on one card and two, both prompt passes, with and without
+// the vision tower and the drafter, at 1, 2, 4, 8 and 16 requests, at --max-len auto, the largest and a short context;
+// tight cards and refusal messages; and the drafter's staging of a prompt pass's tapped rows over every way a prompt is
+// cut.
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,39 +16,46 @@
 #include "model/muse15.h"
 #include "runtime/muse/muse_sizes.h"
 
+namespace {
+bool refuses(const std::function<void()>& f, const std::vector<std::string>& says) {
+  try {
+    f();
+  } catch (const std::runtime_error& e) {
+    const std::string m = e.what();
+    return std::ranges::all_of(says, [&](const std::string& w) { return m.find(w) != std::string::npos; });
+  }
+  return false;
+}
+}  // namespace
+
 int main() {
   namespace rm = runtime::muse;
+  using runtime::PoolShape;
   const model::Muse15Desc& d = model::muse15();
-  const size_t reserve = size_t(2500) << 20;      // 2.5 GiB
+  const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const size_t card_32g = size_t(32650) << 20;    // Arc Pro B70 usable VRAM
   const size_t vision_2g = size_t(2200) << 20;    // vision tower + scratch headroom
+  const uint32_t whole = runtime::kv_pages(d.trained_max_len);   // the pages of one request of the trained context
+  CHECK_EQ(whole, 512u);
 
-  // Per-position cost: 13 * 320 (global 4-bit KV) + 1024 (widened bf16 K/V) + 512 (RoPE) = 5,696 B/pos.
-  CHECK_EQ(rm::bytes_per_pos(d), size_t(5696));
+  // A position of the global layers: 13 x 320 bytes (4-bit K and V and their scales), half of them on each of two cards.
+  CHECK_EQ(rm::page_bytes(d), size_t(4160) * runtime::kKvPage);
+  CHECK_EQ(rm::page_bytes(d, 2), size_t(2080) * runtime::kKvPage);
+  // Sixteen requests of the trained context, over both cards: more than two cards hold beside the model.
+  CHECK_EQ(2 * rm::page_bytes(d, 2) * 16 * whole, size_t(69793218560));
 
-  // Both prefill backends (l0 bf16 and l0-int8 W4A8) must fit default auto and trained_max_len on a 32 GB B70,
-  // with and without vision headroom, and cleanly size down when the DFlash 2 drafter is also loaded.
-  const size_t dflash_bytes = rm::muse_dflash_bytes(d);
-  CHECK(dflash_bytes > size_t(1800) << 20 && dflash_bytes < size_t(2600) << 20);
-  for (bool pf_w4a8 : {false, true}) {
-    for (size_t vbytes : {size_t(0), vision_2g}) {
-      // auto: the trained context under l0-int8, whose pass caches no weights; 65,536 under l0, where every further
-      // position takes room from the weight copies
-      const uint32_t auto_len = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes);
-      CHECK_EQ(auto_len, pf_w4a8 ? d.trained_max_len : rm::kAutoMaxLen);
-      CHECK_EQ(rm::max_len_that_fits(d, card_32g, reserve, pf_w4a8, vbytes), d.trained_max_len);
-      const uint32_t max_len = rm::served_max_len(d, card_32g, reserve, false, d.trained_max_len, pf_w4a8, vbytes);
-      CHECK_EQ(max_len, d.trained_max_len);
-      const rm::Sizes s = rm::sizes(d, max_len, pf_w4a8);
-      CHECK(s.total() <= card_32g - reserve - vbytes);
-      // With DFlash 2 drafter (+ optional vision) on one 32 GB B70: > 1M still fits (or >= 800k with vision).
-      const uint32_t df_len = rm::max_len_that_fits(d, card_32g, reserve, pf_w4a8, vbytes, dflash_bytes);
-      CHECK(df_len >= 800000u && df_len <= d.trained_max_len);
-      CHECK(rm::sizes(d, df_len, pf_w4a8).total() <= card_32g - reserve - vbytes - dflash_bytes);
-    }
-    // l0-int8 uses less prefill scratch than l0 (no 531 MB pf_w_).
-    CHECK(rm::sizes(d, 8192, true).prefill < rm::sizes(d, 8192, false).prefill);
-  }
+  // The plan grows by a page's bytes a page, by the RoPE table and the bf16 K and V a position of the longest context,
+  // and by a table entry a page of each request's context.
+  for (uint32_t tw : {1u, 2u})
+    for (uint32_t seqs : {1u, 2u, 4u, 8u, 16u})
+      for (bool int8 : {false, true}) {
+        const size_t base = rm::sizes(d, PoolShape{seqs, 600, 65536}, int8, tw).total();
+        CHECK_EQ(rm::sizes(d, PoolShape{seqs, 601, 65536}, int8, tw).total() - base, rm::page_bytes(d, tw));
+        CHECK_EQ(rm::sizes(d, PoolShape{seqs, 600, 131072}, int8, tw).total() - base,
+                 size_t(65536) * (d.head_dim * 4 + d.kv_n() / tw * 4) + size_t(seqs) * 32 * 4);
+      }
+  // l0-int8 uses less prefill scratch than l0 (no 531 MB pf_w_).
+  CHECK(rm::sizes(d, rm::whole_pool(8192, 1), true).prefill < rm::sizes(d, rm::whole_pool(8192, 1), false).prefill);
 
   // Muse DFlash 2 descriptor validation (fractional_q4 g256).
   {
@@ -76,168 +84,125 @@ int main() {
     CHECK(refused);
   }
 
-  // Tight card (~19.5 GiB): auto scales down below trained_max_len cleanly; explicit above fit refuses cleanly.
-  const size_t tight = size_t(19500) << 20;
-  for (bool pf_w4a8 : {false, true}) {
-    const uint32_t fit = rm::max_len_that_fits(d, tight, reserve, pf_w4a8);
-    CHECK(fit >= 65536u && fit < d.trained_max_len);
-    CHECK_EQ(fit % rm::kMaxLenQuantum, 0u);
-    const uint32_t tight_auto = rm::served_max_len(d, tight, reserve, true, 0, pf_w4a8, 0);
-    CHECK_EQ(tight_auto, pf_w4a8 ? fit : std::min(fit, rm::kAutoMaxLen));
-    bool refused = false;
-    try {
-      (void)rm::served_max_len(d, tight, reserve, false, fit + 256, pf_w4a8, 0);
-    } catch (const std::runtime_error& e) {
-      refused = std::string(e.what()).find(std::to_string(fit)) != std::string::npos;
-    }
-    CHECK(refused);
-  }
-
-  // Card too small even for fixed weights: fit == 0 and auto refuses cleanly.
-  CHECK_EQ(rm::max_len_that_fits(d, size_t(16000) << 20, reserve, false), 0u);
-  bool refused_small = false;
-  try {
-    (void)rm::served_max_len(d, size_t(16000) << 20, reserve, true, 0, true);
-  } catch (const std::runtime_error&) {
-    refused_small = true;
-  }
-  CHECK(refused_small);
-
-  // Multi-slot single-card batching (--max-num-seqs 2, 4, 8) across l0 and l0-int8 with optional vision + DFlash 2.
-  for (uint32_t seqs : {2u, 4u, 8u}) {
-    const size_t df_s = rm::muse_dflash_bytes(d, seqs);
-    for (bool pf_w4a8 : {false, true}) {
-      for (size_t vbytes : {size_t(0), vision_2g}) {
-        const uint32_t len_plain = rm::max_len_that_fits(d, card_32g, reserve, pf_w4a8, vbytes, 0, seqs);
-        CHECK(len_plain >= 200000u && len_plain <= d.trained_max_len);
-        CHECK(rm::sizes(d, len_plain, pf_w4a8, seqs).total() <= card_32g - reserve - vbytes);
-        const uint32_t len_df = rm::max_len_that_fits(d, card_32g, reserve, pf_w4a8, vbytes, df_s, seqs);
-        CHECK(len_df >= 150000u && len_df <= d.trained_max_len);
-        CHECK(rm::sizes(d, len_df, pf_w4a8, seqs).total() <= card_32g - reserve - vbytes - df_s);
-      }
-    }
-  }
-
-  // Two-card tensor parallel (--parallel tp, tp_world = 2): per-position cost is 13*160 + 512 + 512 = 3,104 B/pos.
-  CHECK_EQ(rm::bytes_per_pos(d, 1, 2), size_t(3104));
-  // Linearity check: sizes(len) == sizes(0) + len * bytes_per_pos for both l0 and l0-int8 and seqs = 1..8.
-  for (uint32_t seqs : {1u, 2u, 4u, 8u}) {
-    const size_t df_tp = rm::muse_dflash_bytes(d, seqs, 2);
-    for (bool pf_w4a8 : {false, true}) {
-      CHECK_EQ(rm::sizes(d, 65536, pf_w4a8, seqs, 2).total(),
-               rm::sizes(d, 0, pf_w4a8, seqs, 2).total() + size_t(65536) * rm::bytes_per_pos(d, seqs, 2));
-      for (size_t vbytes : {size_t(0), vision_2g}) {
-        const uint32_t len_plain = rm::max_len_that_fits(d, card_32g, reserve, pf_w4a8, vbytes, 0, seqs, 2);
-        CHECK(len_plain >= 500000u && len_plain <= d.trained_max_len);
-        if (seqs <= 4u) CHECK_EQ(len_plain, d.trained_max_len);
-        CHECK(rm::sizes(d, len_plain, pf_w4a8, seqs, 2).total() <= card_32g - reserve - vbytes);
-        const uint32_t len_df = rm::max_len_that_fits(d, card_32g, reserve, pf_w4a8, vbytes, df_tp, seqs, 2);
-        CHECK(len_df >= 500000u && len_df <= d.trained_max_len);
-        if (seqs <= 4u) CHECK_EQ(len_df, d.trained_max_len);
-        CHECK(rm::sizes(d, len_df, pf_w4a8, seqs, 2).total() <= card_32g - reserve - vbytes - df_tp);
-        // Explicit max_len at trained_max_len when seqs <= 4 must succeed.
-        if (seqs <= 4u) {
-          CHECK_EQ(rm::served_max_len(d, card_32g, reserve, false, d.trained_max_len, pf_w4a8, vbytes, df_tp, seqs, 2),
-                   d.trained_max_len);
-        }
-      }
-    }
-  }
-  // The verify lists' scratch on a card of two holds the plain step's 512 key blocks a row at 16 rows.
-  CHECK(rm::sizes(d, 0, false, 2, 2).decode - rm::sizes(d, 0, false, 1, 2).decode >=
-        size_t(d.q_heads / 2) * 512 * 16 * (d.head_dim * 4 + 8));
-  // Tight card under TP=2 (~13 GiB): auto scales cleanly and explicit above fit refuses naming the fit limit.
-  const size_t tight_tp = size_t(13000) << 20;
-  for (bool pf_w4a8 : {false, true}) {
-    const uint32_t fit = rm::max_len_that_fits(d, tight_tp, reserve, pf_w4a8, 0, 0, 1, 2);
-    CHECK(fit >= 65536u && fit < d.trained_max_len);
-    bool refused = false;
-    try {
-      (void)rm::served_max_len(d, tight_tp, reserve, false, fit + 256, pf_w4a8, 0, 0, 1, 2);
-    } catch (const std::runtime_error& e) {
-      const std::string msg = e.what();
-      refused = msg.find("TP=2") != std::string::npos && msg.find(std::to_string(fit)) != std::string::npos;
-    }
-    CHECK(refused);
-  }
-
-  // --max-len auto and the l0 pass's weight copies: one card and two, 1 to 8 requests, both passes, with and without
-  // the vision tower and the drafter. Auto under l0 is the longest of 65,536, 131,072 and 262,144 that takes
-  // no more of the copies than kAutoCopiesOne / kAutoCopiesTp; under l0-int8 the longest that fits. The copies never take the tower's, the drafter's or the reserve's room, at auto and at the largest
-  // context.
+  // The served pool: every request may grow to the trained context, whatever their number, the pool holds one such
+  // request at least and takes all the room there is; under l0 its pages past the first kPoolBase hold weight copies until
+  // requests need them. What is planned, the copies beside the pool and the reserve fit the card, and the engine takes
+  // the pool's pages at every --max-len.
   size_t every_linear[3] = {0, 0, 0};   // every layer linear's bf16 copy, by cards
   for (uint32_t tw : {1u, 2u})
     for (model::MuseLinearId id : d.layer_linears())
       every_linear[tw] += size_t(d.layers) * d.linear(id).K * d.linear(id).N / tw * 2;
   for (uint32_t tw : {1u, 2u}) {
-    CHECK_EQ(rm::weight_cache_bytes(d, ~size_t(0), tw), every_linear[tw]);
-    CHECK_EQ(rm::weight_cache_bytes(d, 0, tw), size_t(0));
-    for (uint32_t seqs : {1u, 2u, 4u, 8u}) {
-      for (bool pf_w4a8 : {false, true}) {
-        for (size_t vbytes : {size_t(0), vision_2g}) {
+    CHECK_EQ(rm::weight_cache_bytes(d, ~size_t(0), 0, tw), every_linear[tw]);
+    CHECK_EQ(rm::weight_cache_bytes(d, 0, 0, tw), size_t(0));
+    for (uint32_t seqs : {1u, 2u, 4u, 8u, 16u}) {
+      if (seqs > rm::max_seqs(tw)) continue;
+      for (bool int8 : {false, true}) {
+        for (size_t vision : {size_t(0), vision_2g}) {
           for (size_t df : {size_t(0), rm::muse_dflash_bytes(d, seqs, tw)}) {
-            const auto cached = [&](uint32_t len) {
-              return rm::weight_cache_bytes(
-                  d, rm::weight_cache_budget(d, card_32g, reserve, len, pf_w4a8, vbytes, df, seqs, tw), tw);
+            // the most a card holds beside the plan, for one longest context: a page more does not fit
+            const auto fits = [&](const PoolShape& p) {
+              return rm::sizes(d, p, int8, tw).total() + vision + df + reserve <= card_32g;
             };
-            const uint32_t fit = rm::max_len_that_fits(d, card_32g, reserve, pf_w4a8, vbytes, df, seqs, tw);
-            const uint32_t len = rm::served_max_len(d, card_32g, reserve, true, 0, pf_w4a8, vbytes, df, seqs, tw);
-            CHECK(fit >= 2 * rm::kAutoMinLen);
-            if (pf_w4a8) {
-              CHECK_EQ(len, fit);
-              CHECK_EQ(cached(len), size_t(0));
-            } else {
-              const size_t give = tw == 1 ? rm::kAutoCopiesOne : rm::kAutoCopiesTp, at_min = cached(rm::kAutoMinLen);
-              CHECK(len == 65536u || len == 131072u || len == 262144u);
-              CHECK(cached(len) > 0 && cached(len) + give >= at_min && at_min < every_linear[tw]);
-              if (len < rm::kAutoMaxLen) CHECK(cached(std::min(2 * len, fit)) + give < at_min);
-              // the lengths measured within 1 % of 65,536 at 1 and 8 requests
-              if (seqs == 1) CHECK_EQ(len, 262144u);
-              if (seqs == 8) CHECK_EQ(len, tw == 1 ? 131072u : 65536u);
-              std::printf("auto: %u cards, %u requests, vision %d, drafter %d: %u ids, copies %.2f GB (%.2f at 65,536)\n",
-                          tw, seqs, vbytes != 0, df != 0, len, double(cached(len)) / 1e9, double(at_min) / 1e9);
-            }
-            // the tower's bytes come out of the copies' room, byte for byte
-            if (!pf_w4a8 && vbytes != 0) {
-              const size_t with = rm::weight_cache_budget(d, card_32g, reserve, len, false, vbytes, df, seqs, tw);
-              CHECK(with > 0);
-              CHECK_EQ(with + vbytes, rm::weight_cache_budget(d, card_32g, reserve, len, false, 0, df, seqs, tw));
-            }
-            for (uint32_t at : {len, fit}) {
-              CHECK(rm::sizes(d, at, pf_w4a8, seqs, tw).total() + cached(at) + vbytes + df + reserve <= card_32g);
-              CHECK_EQ(rm::served_max_len(d, card_32g, reserve, false, at, pf_w4a8, vbytes, df, seqs, tw), at);
+            const PoolShape most =
+                rm::pool_that_fits(d, seqs, card_32g, reserve, d.trained_max_len, int8, vision, df, tw);
+            CHECK(fits(most) && most.cap == d.trained_max_len);
+            CHECK(most.pages == seqs * whole || !fits({seqs, most.pages + 1, most.cap}));
+            for (uint32_t asked : {0u, d.trained_max_len, 100000u, 33280u, 4096u}) {   // 0: --max-len auto
+              const PoolShape p = rm::served_pool(d, seqs, card_32g, reserve, asked == 0, asked, int8, vision, df, tw);
+              CHECK_EQ(p.seqs, seqs);
+              CHECK_EQ(p.cap, asked ? asked : d.trained_max_len);
+              const uint32_t all = seqs * runtime::kv_pages(p.cap), seg = int8 ? 1 : rm::kPoolSeg;
+              const uint32_t base = rm::pool_base(p.pages, int8);
+              CHECK(p.pages >= runtime::kv_pages(p.cap) && p.pages < all + seg);
+              CHECK(fits(p) && (p.pages >= all || !fits({seqs, p.pages + seg, p.cap})));
+              CHECK(int8 || all <= rm::kPoolBase + rm::kPoolSeg ? base <= p.pages : base == rm::kPoolBase);
+              CHECK(rm::pool_starts(p.pages, base));   // the engine takes it
+              const size_t beside = rm::weight_cache_budget(d, card_32g, reserve, p, int8, vision, df, tw);
+              const size_t lent = size_t(p.pages - base) * rm::page_bytes(d, tw);
+              const size_t kept = rm::weight_cache_bytes(d, beside, 0, tw);
+              const size_t copies = int8 ? 0 : rm::weight_cache_bytes(d, beside, lent, tw);
+              CHECK(rm::sizes(d, p, int8, tw).total() + kept + vision + df + reserve <= card_32g);
+              CHECK(int8 ? kept == 0 && lent == 0 : copies > 0 && copies <= kept + lent && copies < every_linear[tw]);
+              if (asked == 0)
+                std::printf("%u card%s, %2u request%s, %s, vision %d, drafter %d: pool %4u pages = %8llu tokens "
+                            "(%.2f GB a card), %4u from the start; copies %.2f GB, %.2f with the pool full\n",
+                            tw, tw > 1 ? "s" : "", seqs, seqs > 1 ? "s" : "", int8 ? "l0-int8" : "l0", vision != 0,
+                            df != 0, p.pages, (unsigned long long)p.positions(),
+                            double(p.pages * rm::page_bytes(d, tw)) / 1e9, base, double(copies) / 1e9,
+                            double(kept) / 1e9);
             }
           }
         }
+        // the tower's bytes come out of the copies' room, byte for byte
+        const PoolShape p{seqs, whole, d.trained_max_len};
+        if (!int8)
+          CHECK_EQ(rm::weight_cache_budget(d, card_32g, reserve, p, false, vision_2g, 0, tw) + vision_2g,
+                   rm::weight_cache_budget(d, card_32g, reserve, p, false, 0, 0, tw));
       }
     }
   }
 
-  // The drafter's staging of a prompt pass's tapped rows. Each prefill call is one request's pass: a chunk stages at
-  // most kDflashRing rows, a lane's staging, and its rows are projected before the lane's next chunk starts. So the
-  // staging does not grow with the requests, and the drafter's ring holds its window's rows at every snapshot point
+  // The copies in the segments lie back to back in layer order, none past the end.
+  for (uint32_t tw : {1u, 2u}) {
+    const size_t lent = size_t(40 * rm::kPoolSeg) * rm::page_bytes(d, tw);
+    size_t at = 0, own = 0;
+    for (const rm::WeightCopy& c : rm::weight_copies(d, size_t(2) << 30, lent, tw)) {
+      if (c.in == rm::WeightCopy::In::Own) own += c.bytes;
+      if (c.in != rm::WeightCopy::In::Segments) continue;
+      CHECK_EQ(c.at, at);
+      at += c.bytes;
+    }
+    CHECK(own > 0 && own <= size_t(2) << 30 && at > lent / 2 && at <= lent);
+  }
+
+  // Tight cards: auto takes the context that fits, an explicit longer one is refused with that number, and a card that
+  // does not hold the weights is refused.
+  for (uint32_t tw : {1u, 2u}) {
+    const size_t tight = size_t(tw == 1 ? 18000 : 11500) << 20;
+    const std::string where = tw == 1 ? "one card" : "TP=2";
+    for (uint32_t seqs : {1u, 4u}) {
+      for (bool int8 : {false, true}) {
+        const PoolShape p = rm::served_pool(d, seqs, tight, reserve, true, 0, int8, 0, 0, tw);
+        CHECK(p.cap >= rm::kAutoMinLen && p.cap < d.trained_max_len && p.pages >= runtime::kv_pages(p.cap));
+        CHECK_EQ(rm::served_pool(d, seqs, tight, reserve, false, p.cap, int8, 0, 0, tw).cap, p.cap);
+        CHECK(refuses([&] { (void)rm::served_pool(d, seqs, tight, reserve, false, d.trained_max_len, int8, 0, 0, tw); },
+                      {where, "max_len that fits is " + std::to_string(p.cap)}));
+        CHECK(refuses([&] { (void)rm::served_pool(d, seqs, size_t(8000) << 20, reserve, true, 0, int8, 0, 0, tw); },
+                      {where, "max_len that fits is 0"}));
+      }
+    }
+  }
+  // The verify lists' scratch on a card of two holds 128 key blocks a row at 16 rows.
+  CHECK(rm::sizes(d, PoolShape{2, 1, 2048}, false, 2).decode - rm::sizes(d, PoolShape{1, 1, 2048}, false, 2).decode >=
+        size_t(d.q_heads / 2) * rm::kFullTgt * 16 * (d.head_dim * 4 + 8));
+
+  // The drafter's staging of a prompt pass's tapped rows. A chunk stages at most kDflashRing rows of a request, and the
+  // kSnapRows behind a snapshot point inside it, and they are projected before the lane's next chunk starts; with several requests a lane's staging holds what a pass they
+  // share taps (pass_tap_rows), the same for two and for sixteen. The drafter's ring holds its window's rows at every snapshot point
   // and at the call's end: one card and two, both passes, with and without --deterministic and the hook, a call that
   // starts at 0 or at a restart position of a prefix cache hit, and the cuts the scheduler makes for several requests.
   {
     const size_t staging = size_t(rm::kDflashRing) * rm::kDflashTaps * d.hidden * 2;
-    const size_t ring_pair = size_t(2) * rm::kDflashLayers * rm::kDflashRing * 128 * 2;   // a kv head's K and V rings
-    const size_t commit_taps = size_t(rm::kDflashM) * rm::kDflashTaps * d.hidden * 2;      // a row step's kept rows
+    const size_t ring_pair = size_t(2) * rm::kDflashLayers * (rm::kDflashRing + rm::kSnapRows) * 128 * 2;   // a kv head's K and V rings
     for (uint32_t tw : {1u, 2u}) {
       CHECK(rm::muse_dflash_bytes(d, 1, tw) > tw * staging);
       // the verify scratch is the plan's with several requests (sizes), the drafter's with one: counted once; several
-      // also have the kept rows' staging and the scratch of a draft pass of 32 rows in place of 16 (at most 64 MB)
-      const size_t one = rm::muse_dflash_bytes(d, 1, tw) + ring_pair * (8u / tw) + commit_taps;
+      // also have the scratch of a step and a draft pass of 32 rows in place of 16 (at most 64 MB) and the wider staging
+      const size_t one = rm::muse_dflash_bytes(d, 1, tw) + ring_pair * (8u / tw);
       const size_t two = rm::muse_dflash_bytes(d, 2, tw) + rm::verify_scratch_bytes(d, tw);
-      CHECK(two > one && two - one < (size_t(64) << 20));
-      for (uint32_t seqs = 3; seqs <= rm::kMaxSeqs; ++seqs)   // each further request: its rings and a control block
+      const size_t wider = tw * size_t(rm::pass_tap_rows(2, tw) - rm::pass_tap_rows(1, tw)) * rm::kDflashTaps * d.hidden * 2;
+      CHECK(two > one + wider && two - one - wider < (size_t(64) << 20));
+      for (uint32_t seqs = 3; seqs <= rm::max_seqs(tw); ++seqs)   // each further request: its rings
         CHECK_EQ(rm::muse_dflash_bytes(d, seqs, tw),
-                 rm::muse_dflash_bytes(d, 2, tw) + (seqs - 2) * (ring_pair * (8u / tw) + 128));
-      for (bool pf_w4a8 : {false, true}) {   // a second request: its rings, its global K/V and the row steps' scratch
-        const rm::Plan one = rm::plan(d, 4096, pf_w4a8, 1, tw);
-        CHECK_EQ(rm::sizes(d, 4096, pf_w4a8, 2, tw).total() - rm::sizes(d, 4096, pf_w4a8, 1, tw).total(),
-                 one.persistent.ring_k + one.persistent.ring_v +
-                     size_t(4096) * (rm::bytes_per_pos(d, 2, tw) - rm::bytes_per_pos(d, 1, tw)) +
-                     rm::verify_scratch_bytes(d, tw, rm::kRowsMost) + rm::tp_mail_bytes(d.hidden) + rm::tp_ctr_bytes(d.hidden));
+                 rm::muse_dflash_bytes(d, 2, tw) + (seqs - 2) * ring_pair * (8u / tw));
+      for (bool pf_w4a8 : {false, true}) {   // a second request: its rings, its table, a Control of a pass and the row steps' scratch
+        const PoolShape one_pool{1, 4, 4096}, two_pool{2, 4, 4096};
+        const rm::Plan one = rm::plan(d, one_pool, pf_w4a8, tw);
+        CHECK_EQ(rm::sizes(d, two_pool, pf_w4a8, tw).total() - rm::sizes(d, one_pool, pf_w4a8, tw).total(),
+                 one.persistent.ring_k + one.persistent.ring_v + one.persistent.page_table + one.prefill.pf_ctrl +
+                     rm::verify_scratch_bytes(d, tw, rm::kRowsMost) + rm::tp_mail_bytes(d.hidden) +
+                     rm::tp_ctr_bytes(d.hidden));
       }
     }
     // a call's chunks: (tapped positions, the ring's window whole at `at`)
@@ -284,7 +249,7 @@ int main() {
           }
           // Several requests: the scheduler cuts each prompt (the adapter's prefill_cut) and each cut is a call of
           // its own with no hook, snapshots between the calls; up to 8 prompts in turn, beside decoding requests,
-          // whose row step stages its 16 rows apart from the prompt's (commit_taps above).
+          // whose row step stages its rows apart from the prompt's.
           for (bool cache_on : {false, true}) {
             for (uint32_t start : starts) {
               for (uint32_t n : lens) {
@@ -292,7 +257,7 @@ int main() {
                 std::fill(in_ring.begin(), in_ring.begin() + start, true);
                 for (uint32_t pos = start; pos < start + n;) {
                   const uint32_t cut = runtime::prefill_chunk_rows(pos, start + n - pos, rm::kPrefillChunk, cache_on,
-                                                                   rm::kBlock, false, 0, grid);
+                                                                   rm::kBlock, tw == 2, grid ? 0 : 1, grid);
                   CHECK(cut > 0 && cut <= rm::kPrefillChunk);
                   (void)walk(pos, cut, 0, false, grid, det, tw, in_ring);
                   pos += cut;
@@ -305,10 +270,6 @@ int main() {
     }
   }
 
-  std::printf("muse_plan_test OK (1M total: 1-card l0 %.2f / l0-int8 %.2f GB, TP=2 l0 %.2f / l0-int8 %.2f GB/card)\n",
-              double(rm::sizes(d, d.trained_max_len, false).total()) / 1e9,
-              double(rm::sizes(d, d.trained_max_len, true).total()) / 1e9,
-              double(rm::sizes(d, d.trained_max_len, false, 1, 2).total()) / 1e9,
-              double(rm::sizes(d, d.trained_max_len, true, 1, 2).total()) / 1e9);
+  std::printf("muse_plan_test OK\n");
   return 0;
 }

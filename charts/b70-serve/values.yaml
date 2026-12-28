@@ -67,8 +67,8 @@ probes:
     failureThreshold: 1
 
 # CPU and memory requests and limits ({requests: {...}, limits: {...}}); the chart adds the cards to the limits. The
-# prefix cache's auto size reads the node's memory, not the pod's limit: with a memory limit, also pass
-# --prefix-cache-gb below it in extraArgs.
+# prefix cache's auto size counts the node's free memory and the pod's memory limit, and leaves 8 GiB of the smaller
+# one free.
 resources: {}
 
 service:

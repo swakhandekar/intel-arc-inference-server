@@ -1,7 +1,9 @@
 #pragma once
 #include <cstdint>
 #include <span>
+#include <string>
 
+#include "kernels/kernels.h"
 #include "loader/loader.h"
 #include "runtime/buffers.h"
 #include "runtime/prefill/context.h"
@@ -72,6 +74,16 @@ void gdn_calls(Context& cx, KernelCache& kc, PrefillScratch& s, std::span<const 
 // the GDN head's sub-group form (Qwen3.8's 16 / 48 heads, its tp card's 8 / 24), which can end in out_proj's int8
 // rotation and quantisation (pf_gated_head_had)
 bool gdn_head_had(const model::ModelDesc& d);
+// The intra-chunk launch's binary (pf_gdn_intra) at these heads, in the kernel folder `dir`: with `own` the int8 pass's own,
+// pf_gdn_intra.._I8, where the build holds one.
+std::string gdn_intra_variant(const std::string& dir, uint32_t k_heads, uint32_t v_heads, bool own);
+// The same for a card's descriptor (ModelDesc or Qwen4ExpDesc): its own in the int8 pass (`i8`: the head writes out_proj's
+// int8 rows) of a model that takes it (gdn_intra_i8). The names' lists hold the plain one: the bf16 pass, Qwen3.8's short
+// chunks in the int8 pass and every build without the other launch it.
+template <class Desc>
+std::string gdn_intra_variant(const Desc& card, bool i8, const std::string& dir = kernels::kernel_dir()) {
+  return gdn_intra_variant(dir, card.gdn_k_heads, card.gdn_v_heads, i8 && card.gdn_intra_i8);
+}
 
 // What one `gdn_chunk` call appends to the L0 list. Asserted through
 // `Context::launches()` rather than restated in prose; launch

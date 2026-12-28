@@ -274,8 +274,7 @@ struct MtpBuffers : MtpDims {
 //   pages     device: the KV page table, `kv_pages` u32 - the engine writes it; zero() keeps it
 struct SlotBuffers : SlotDims {
   SlotBuffers(l0::Context& ctx, const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages);
-  std::unique_ptr<l0::Mem> states;
-  l0::Mem rings;
+  std::unique_ptr<l0::Mem> states, rings;   // null: none
   l0::Mem controls;
   l0::Mem pages;
   uint32_t seqs;

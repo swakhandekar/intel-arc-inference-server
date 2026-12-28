@@ -45,14 +45,14 @@ struct PromptPiece {
 struct TokIface {
   virtual ~TokIface() = default;
   virtual std::vector<uint32_t> encode(std::string_view text) = 0;
-  // A prompt in pieces: each piece encoded on its own and the ids joined. `reuse`: the serial server's prompts, one at
+  // A prompt in pieces: each piece encoded on its own and the ids joined. `reuse`: a request's prompts, one at
   // a time - the ids of the previous prompt's leading pieces that are unchanged are kept.
   virtual std::vector<uint32_t> encode_pieces(const std::vector<PromptPiece>& pieces, bool reuse) {
     (void)pieces;
     (void)reuse;
     throw std::logic_error("this tokenizer cannot encode a prompt in pieces");
   }
-  // The serial server's prompts, one at a time: encode(text), which may reuse the ids of the previous prompt's shared
+  // The requests' prompts, one at a time: encode(text), which may reuse the ids of the previous prompt's shared
   // start (tok::Tokenizer::encode_extending).
   virtual std::vector<uint32_t> encode_prompt(std::string_view text) { return encode(text); }
   virtual std::string decode(const std::vector<uint32_t>& ids) = 0;
@@ -352,16 +352,19 @@ struct EngineIface {
   // prefill scratch to the expert tier) puts it back; the default is reset().
   virtual void reset_to_load() { reset(); }
   virtual void prefill(const std::vector<uint32_t>& ids) = 0;
-  // prefill() of a prompt's ids up to a snapshot point, the rest of the prompt in the next call. The block hook runs at
-  // its end as at every prefill's; an engine that cuts a prompt at its grid point (runtime::prefill_grid_point) cuts
-  // none here, since the end is a restore point itself. The default is prefill().
-  virtual void prefill_part(const std::vector<uint32_t>& ids) { prefill(ids); }
   virtual uint32_t step(const Sampling& s) = 0;
   virtual uint32_t max_len() = 0;
   virtual uint32_t pos() = 0;
+  // A call that threw left the session without a valid state although the cards are well (one card's part came too late, or a
+  // step's n-gram rows from the drive):
+  // reset() or load_state() starts it again, and the request may be computed again. false (the default): the error is
+  // the request's.
+  virtual bool state_lost() { return false; }
   // the pending id - what the next step(), step_many() or proposer iteration returns first - read without
-  // running a decode step. After a prefill or ingest it is the first generated id, which the server then sends before
-  // that call runs; a request that samples draws it here from the prompt's last logits row, as that call would.
+  // running a decode step. After a prefill or ingest it is the first generated id, after a step or a speculative run
+  // the id the run's last row gave; the server sends it before the next call runs. A request that samples draws its
+  // first one here from the prompt's last logits row, as that call would. truncate_to() and redraw_banned() may replace
+  // it, a second call without them returns the same id.
   // std::nullopt (the default) where the engine cannot say: the server learns it from the call.
   virtual std::optional<uint32_t> pending_id(const Sampling&) { return std::nullopt; }
   // A request's images (runtime/prompt_media.h): its tokens' rotary positions and the embedding rows its prompt pass
@@ -373,7 +376,6 @@ struct EngineIface {
 
   // the prefix cache's engine calls, runtime::Engine's behind
   // EngineAdapter. Defaults throw, so an engine without them runs with the cache off only.
-  using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   virtual uint32_t block() { return 2048; }                  // runtime::Engine::kBlock
   // the positions a prompt-pass snapshot is restored at to continue with a prefill: multiples of it
   // (runtime::kRestoreGrid: the linear attention's sub-chunk), so the rest of the prompt is computed as a cold run
@@ -391,10 +393,17 @@ struct EngineIface {
   virtual void load_state(const void*, uint32_t) { unsupported<int>(); }
   virtual void save_kv(uint32_t, uint32_t, void*) { unsupported<int>(); }
   virtual void load_kv(uint32_t, uint32_t, const void*) { unsupported<int>(); }
-  virtual void set_block_hook(BlockHook) { unsupported<int>(); }
+  // BatchEngineIface::snap_beside's twin, for one request of several behind cli::ReplicaEngine: between
+  // snap_beside(true) and snap_beside(false) save_state and save_kv return with their copies to the host still running;
+  // from any thread, snap_beside_wait() waits for them and snap_beside_done() asks whether they ended. The caller waits
+  // before a call that changes the session.
+  // False: it copies within each call.
+  virtual bool snap_beside(bool) { return false; }
+  virtual void snap_beside_wait() {}
+  virtual bool snap_beside_done() { return true; }
   // what the first decode call reads beyond the state and the KV once a prefill has ended - the last
   // prompt row's logits (a sampled first id draws from them) and the pending id. head_bytes() == 0 (the default):
-  // none kept, a prompt is never restored whole. save_head runs in the prompt-end hook after save_state and save_kv;
+  // none kept, a prompt is never restored whole. save_head runs once the prefill that ends the prompt has;
   // load_head after load_state and load_kv at that same pos, and then leaves the engine as that prefill did - the
   // first generated id pending, a new request begun - with nothing to prefill.
   virtual size_t head_bytes() { return 0; }
@@ -430,8 +439,7 @@ struct EngineIface {
   // unsure of (Inkling's DFlash 2: the walk's confidence). The policy learns from the drafts that were verified.
   virtual uint32_t drafted(uint32_t k) { return k; }
   // True when the engine drafts its deepest block (mtp_k()) whenever step_many asks for any drafts and verifies the
-  // count it picks itself (Flash-Next's DFlash 2 with the draft stop): the scheduler then asks each row for mtp_k(), as
-  // the one-request server does.
+  // count it picks itself (Flash-Next's DFlash 2 with the draft stop): the scheduler then asks each row for mtp_k().
   virtual bool drafts_deepest() { return false; }
 
   // `--spec mtp` with auto K, greedy requests: the drafts chosen as they are made (server::StepK).
@@ -475,6 +483,8 @@ struct EngineIface {
   //   - no drafts: step_many(s, k) - one DFlash iteration at k (k = 0: one plain step).
   // It returns x and the kept drafts; truncate_to() shortens the run as after step_many().
   virtual uint32_t dflash_window() { return 0; }
+  // The positions a tap drafter's ring holds (0: no such drafter), also where no lookup runs inside it.
+  virtual uint32_t drafter_ring() { return 0; }
   virtual std::vector<uint32_t> step_drafts_or_many(const Sampling& s, uint32_t k, const Proposer& propose) {
     (void)propose;
     return step_many(s, k);

@@ -35,6 +35,7 @@
 #include "cli/qwen4exp_chat.h"
 #include "server/chat_format.h"
 #include "server/chat_qwen4.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 #include "tokenizer/chat_template.h"
@@ -99,7 +100,7 @@ struct NoTemplate : server::TemplateIface {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& tokenizer) : tok(tokenizer), server({tok, tmpl, engine}, options()) {
+  explicit Fixture(const std::string& tokenizer) : tok(tokenizer), server({tok, tmpl, engine}, options(), &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -115,6 +116,7 @@ struct Fixture {
   RealTok tok;
   NoTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 

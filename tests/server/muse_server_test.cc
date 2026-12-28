@@ -28,6 +28,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <httplib.h>
@@ -36,6 +37,7 @@
 #include "check.h"
 #include "server/chat_format.h"
 #include "server/chat_muse.h"
+#include "server/engine_slots.h"
 #include "server/loop_guard.h"
 #include "server/mock.h"
 #include "server/openai.h"
@@ -161,12 +163,22 @@ struct NotingEngine : MockEngine {
     }
     notes.push_back(std::move(n));
   }
+  bool fresh = false;   // the pending id is still to be drawn: a prompt's or the server's own ids' last row
+  void prefill(const std::vector<uint32_t>& ids) override {
+    MockEngine::prefill(ids);
+    fresh = true;
+  }
+  void ingest(const std::vector<uint32_t>& ids) override {
+    MockEngine::ingest(ids);
+    fresh = true;
+  }
   uint32_t step(const server::Sampling& s) override {
     note(s, at < script.size() ? script[at] : kEosId, at + 1);
+    fresh = false;
     return MockEngine::step(s);
   }
   std::optional<uint32_t> pending_id(const server::Sampling& s) override {
-    note(s, 0, at);
+    if (std::exchange(fresh, false)) note(s, 0, at);
     return MockEngine::pending_id(s);
   }
   // the first note of a row after `id`, and the last
@@ -187,7 +199,7 @@ struct NotingEngine : MockEngine {
 bool has(const std::vector<uint32_t>& ids, uint32_t id) { return std::ranges::find(ids, id) != ids.end(); }
 
 struct Fixture {
-  Fixture() : server({tok, tmpl, engine}, options()) { CHECK(server.start()); }
+  Fixture() : server({tok, tmpl, engine}, options(), &slots) { CHECK(server.start()); }
   ~Fixture() { server.stop(); }
   static server::Options options() {
     server::Options o;
@@ -216,6 +228,7 @@ struct Fixture {
   MuseTok tok;
   NoTemplate tmpl;
   NotingEngine engine;
+  EngineSlots slots{engine};
   server::Server server;
 };
 

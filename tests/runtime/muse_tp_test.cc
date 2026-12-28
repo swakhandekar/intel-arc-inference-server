@@ -497,7 +497,7 @@ int main(int argc, char** argv) {
   {
     namespace rm = runtime::muse;
     // One request without a drafter never verifies in a server, so the plan has no verify scratch; part 2 above does.
-    const size_t plan = rm::sizes(eng.desc(), kMaxLen, pf_w4a8, kSeqs, 2).total() +
+    const size_t plan = rm::sizes(eng.desc(), rm::whole_pool(kMaxLen, kSeqs), pf_w4a8, 2).total() +
                         (eng.has_drafter() ? rm::muse_dflash_bytes(eng.desc(), kSeqs, 2)
                          : kSeqs == 1      ? rm::verify_scratch_bytes(eng.desc(), 2)
                                            : 0);

@@ -470,7 +470,7 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
       if (mtp && dev + 1 == p.devices) add_groups(dp, mtp_sizes(d, max_len, rows));
     }
     if (dp.dflash && dflash) {
-      // beside several requests the staging holds a prompt call's runs (df_staging_rows: a pass)
+      // the staging holds a prompt call's runs (df_staging_rows: a pass)
       const uint32_t taps = uint32_t(dflash->taps.size()), w = dflash->max_window();
       dp.drafter = dflash_plan_bytes(*dflash, d.hidden, d.vocab, max_len, df_format, df_draft_rows(d, df_format)) +
                    dflash_seqs_bytes(*dflash, d.hidden, d.vocab, max_len, df_format, d.seqs) +
@@ -1073,12 +1073,14 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
       const bool head = mtp && p.holds_mtp(r);
       if (dflash) {   // split: the layers, ring and buffers on card 0; the rerank's head, the selector and the
                       // prompt tap staging on card 1 (dflash::DFlashDrafter::attach_split, the tp prefill's taps);
-                      // card 0 a window's staging too (its own rows under the gated residuals' row split)
-        // (beside several requests the staging holds a prompt call's runs: df_staging_rows, kTpPfChunks passes)
+                      // card 0 one request's staging too (its own rows under the gated residuals' row split)
+        // (the staging holds a prompt call's runs: df_staging_rows, kTpPfChunks passes)
         const uint32_t taps = uint32_t(dflash->taps.size()), w = dflash->max_window();
         const uint32_t rows = df_draft_rows(one, df_format);   // the batched pass's rows on both cards
         const size_t head = split_head_bytes(*dflash, one.hidden, one.vocab, max_len, df_format, rows),
-                     staged = df_staging_bytes(one.hidden, taps, df_staging_rows(w, one.seqs, kTpPfChunks * pf_rows));
+                     staged = df_staging_bytes(one.hidden, taps, df_staging_rows(w, one.seqs, kTpPfChunks * pf_rows)),
+                     staged0 = df_staging_bytes(one.hidden, taps, df_staging_rows(w, 1, kTpPfChunks * pf_rows)) -
+                               df_staging_bytes(one.hidden, taps, w);   // past the window dflash_plan_bytes counts
         // several requests: their sessions beside the layers on card 0 (the head side's rows are every session's)
         const size_t more = dflash_seqs_bytes(*dflash, one.hidden, one.vocab, max_len, df_format, one.seqs);
         // past the drafter's four-session lists two groups of requests draft at once: the second's own x and candidates
@@ -1086,7 +1088,8 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
             runtime::dflash::sizes(*dflash, one.hidden, one.vocab, max_len, df_format, true, rows);
         const size_t second = one.seqs > kernels::dflash::kSeqs ? z.x + z.candidate : 0;
         dp.dflash = true;
-        dp.drafter = r == 0 ? dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format, rows) - head + more
+        dp.drafter = r == 0 ? dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format, rows) - head + more +
+                                  staged0
                             : tp_drafter_head_bytes(one) + head + second + staged +
                                   tp_drafter_halves_bytes(*dflash, one.hidden, one.vocab, max_len, df_format, rows);
       }

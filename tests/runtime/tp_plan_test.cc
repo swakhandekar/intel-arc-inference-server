@@ -69,6 +69,20 @@ int main() {
     CHECK(z.own / runtime::kTpPrefillChunks >= i8);
     CHECK(z.land / (runtime::kTpPrefillChunks * runtime::kTpPrefillLandSlots) >= i8);
   }
+  // a pool whose K tensor is past the 2D copies' reach (bf16: from 262,144 positions a card on) plans the memory a
+  // restore's rows pass through there
+  {
+    const auto far = [&](uint32_t positions) {
+      const size_t k = runtime::PersistentDims::sizes(positions, card, runtime::KvCache::Bf16).kv_k;
+      return runtime::tp_card_sizes(card, runtime::tp::layout(card, c), true, false, 0, 0, k).far_rows;
+    };
+    CHECK_EQ(far(262144), size_t(0));
+    CHECK_EQ(far(262144 + runtime::kKvPage), runtime::kFarRowsBytes);
+    const auto fixed = [&](uint32_t positions) {
+      return runtime::tp_card_plan(card, c, positions, 0, runtime::KvCache::Bf16).decode_state;
+    };
+    CHECK(fixed(262144 + runtime::kKvPage) >= fixed(262144) + runtime::kFarRowsBytes);
+  }
   static constexpr char kDFlash2Config[] = {
 #embed "../model/dflash/qwen38_dflash2_config.json" suffix(, 0)
   };
@@ -130,13 +144,21 @@ int main() {
                       runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv), name(proposer),
                       proposer == 1 ? 3u : 7u, slots / 1e9, L4 - old4, L2 - old2);
       }
-      // a block of 16 plans its 16-row tap list's landing at bf16 KV
-      if (proposer == 3) {
-        runtime::DrafterPlan chain = drafter;
-        chain.wide_block = false;
-        const size_t with = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter).total();
-        const size_t without = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, chain).total();
-        CHECK(kv == runtime::KvCache::Bf16 ? with > without : with == without);
+      // the 16-row lists' landing: a block of 16 plans it at bf16 KV (its tap list), a block of 8 at both (its draft
+      // trees' list, whose Control, tables and page table it plans too)
+      if (proposer >= 2) {
+        const runtime::tp::Layout L = runtime::tp::layout(card, c);
+        const size_t landing = runtime::tp_card_sizes(card, L, true, false, 1, 1).total() -
+                               runtime::tp_card_sizes(card, L, true, false, 0, 1).total();
+        CHECK_EQ(landing, size_t(1971200));   // 32 rows in place of 8
+        const size_t lists = runtime::SlotDims::sizes(card, 1, false, runtime::kv_pages(L4)).total();
+        CHECK_EQ(lists, size_t(4 * 832 + 4 * 1024) + size_t(runtime::kv_pages(L4)) * 4);
+        runtime::DrafterPlan other = drafter;
+        other.wide_block = !drafter.wide_block;
+        const size_t mine = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, drafter).total();
+        const size_t its = runtime::tp_card_plan(card, c, L4, kWeights[0], kv, wide, mtp, other).total();
+        const size_t block8 = proposer == 2 ? mine : its, block16 = proposer == 2 ? its : mine;
+        CHECK_EQ(block8, block16 + lists + (kv == runtime::KvCache::Bf16 ? 0 : landing));
       }
       uint32_t cap = 0;
       if (L2 == limit) {

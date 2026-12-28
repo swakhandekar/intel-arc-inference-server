@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/bf16.h"
@@ -17,6 +18,7 @@
 #include "loader/snapshot.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_rows.h"
+#include "runtime/tp_protocol.h"
 
 namespace runtime::muse {
 namespace {
@@ -28,12 +30,20 @@ constexpr uint32_t kPfBatch = 64;          // prefill context projection tile (m
 
 constexpr uint32_t kRowsCur = 32;          // muse_df_embed reads its id at this word (CTRL_CUR)
 constexpr size_t kRowsCtl = 256;           // a block's Control, as far as df_select writes it
+constexpr size_t kRowsLists = 64;          // the shared draft pass's lists kept, one a set of requests
 constexpr size_t kTopkBox = size_t(2) * kR * 32 * 4;   // a 15-row top-16 box, two turns
 constexpr size_t mail_bytes(uint32_t hidden) { return size_t(2) * kM * (hidden / 2) * 4; }   // a 16-row mailbox, two turns
 constexpr size_t rows_table_bytes() {
-  return dflash::seqs_table_words(kRowsMost, kernels::dflash::kSeqsWide) * 4;
+  return dflash::seqs_table_words(kRowsMost, kernels::dflash::kSeqsMost) * 4;
 }
 
+// The linears' forms for 17 to 32 rows in one launch, the 16-row binaries' ten arguments, and the one of two 16-column
+// tiles a sub-group.
+constexpr const char* kRows32Bins[] = {"muse_sm_fq4_KS3_M32", "muse_sm_fq4_KS4_M32"};
+constexpr const char* kRows32Pairs = "muse_sm_fq4_KS4_M32_C2";
+// the lists of a pass over several requests: 16 rows over four requests' rings, 32 over eight, 32 over sixteen
+constexpr dflash::SeqsList kRowsForms[] = {{kM, kernels::dflash::kSeqs}, {kRowsMost, kernels::dflash::kSeqsWide},
+                                           {kRowsMost, kernels::dflash::kSeqsMost}};
 // the names of the kernels a pass over `l.slots` requests in `l.rows` rows runs
 std::string rows_form(const dflash::SeqsList& l) { return "_M" + std::to_string(l.rows) + "_S" + std::to_string(l.slots); }
 
@@ -70,8 +80,8 @@ l0::Kernel& MuseDFlash::kernel(const std::string& bin, const std::string& entry)
   if (it != kerns_.end()) return *it->second;
   auto mit = mods_.find(bin);
   if (mit == mods_.end())
-    mit = mods_.emplace(bin, std::make_unique<l0::Module>(
-                                 ctx_, kernels::path(target_.tp_world > 1 ? kernels::variant_for("tp", bin) : bin))).first;
+    mit = mods_.emplace(bin, ctx_.module(kernels::path(target_.tp_world > 1 ? kernels::variant_for("tp", bin) : bin)))
+              .first;
   return *kerns_.emplace(std::move(key), std::make_unique<l0::Kernel>(mit->second->kernel(entry.c_str()))).first->second;
 }
 
@@ -99,9 +109,12 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
       imm_(imm),
       target_(target),
       seqs_(seqs),
-      fence_(q) {
-  if (seqs_ == 0 || seqs_ > kMaxSeqs)
-    throw std::invalid_argument("muse dflash: seqs must be in 1.." + std::to_string(kMaxSeqs));
+      rows_kv_{ProjectLists(q), ProjectLists(q)},
+      rows_ctl_in_(l0::CmdList::regular(ctx)),
+      fence_(q),
+      commit_fence_(q) {
+  if (seqs_ == 0 || seqs_ > max_seqs(target_.tp_world))
+    throw std::invalid_argument("muse dflash: seqs must be in 1.." + std::to_string(max_seqs(target_.tp_world)));
   const auto t0 = std::chrono::steady_clock::now();
   const std::string dir = loader::resolve_snapshot(draft_snapshot);
   const common::json::Value cfg = loader::read_json(dir + "config.json");
@@ -237,6 +250,10 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
     const uint16_t* succ_src = req_bf16("candidate_selector.successor_codebook", {d_.vocab, rank});
     pred_ = alloc_dev(pred_src, size_t(d_.vocab) * rank * 2);
     succ_ = alloc_dev(succ_src, size_t(d_.vocab) * rank * 2);
+    if (target_.pairs) {
+      pred_host_.assign(pred_src, pred_src + size_t(d_.vocab) * rank);
+      succ_host_.assign(succ_src, succ_src + size_t(d_.vocab) * rank);
+    }
   }
   mask_row_ = alloc_dev(target_.mask_row.data(), size_t(H) * 4);
 
@@ -250,9 +267,15 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
   dctl_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Shared, sizeof(dflash::DFlashCtl));
   device_bytes_ += dctl_->size();
   std::memset(dctl_->ptr(), 0, dctl_->size());
-  rows_ctl_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Shared, 2 * seqs_ * sizeof(dflash::DFlashCtl));
-  device_bytes_ += rows_ctl_->size();
-  std::memset(rows_ctl_->ptr(), 0, rows_ctl_->size());
+  const auto host = [&](size_t bytes) {
+    auto m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, bytes);
+    std::memset(m->ptr(), 0, bytes);
+    return m;
+  };
+  rows_ctl_host_ = host((seqs_ > 1 ? kRowsMost : kM) * sizeof(dflash::DFlashCtl));
+  rows_ctl_ = alloc_dev(rows_ctl_host_->ptr(), rows_ctl_host_->size());
+  rows_ctl_in_.copy(rows_ctl_->ptr(), rows_ctl_host_->ptr(), rows_ctl_->size());
+  rows_ctl_in_.close();
   if (tr == 0u) {
     out_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Shared, sizeof(dflash::DFlashDraftOut));
     device_bytes_ += out_->size();
@@ -265,16 +288,21 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
   for (uint32_t s = 0; s < seqs_; ++s) {
     ring_k_.push_back(alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n_loc * 2));
     ring_v_.push_back(alloc_dev(nullptr, size_t(d_.layers) * kDflashRing * kv_n_loc * 2));
+    ring_kept_.push_back(alloc_dev(nullptr, size_t(2) * d_.layers * kSnapRows * kv_n_loc * 2));
   }
   step_taps_ = alloc_dev(nullptr, size_t(seqs_ > 1 ? kRowsMost : kM) * fc_k * 2);   // a row step's most rows
-  if (seqs_ > 1) commit_taps_ = alloc_dev(nullptr, size_t(kM) * fc_k * 2);
   const uint32_t tap_lanes = tw > 1u ? 2u : 1u;
-  pf_taps_ = alloc_dev(nullptr, size_t(tap_lanes) * kDflashRing * fc_k * 2);
+  pf_taps_ = alloc_dev(nullptr, size_t(tap_lanes) * pass_tap_rows(seqs_, tw) * fc_k * 2);
 
   // Scratch (16 rows, 32 with several requests; local TP widths)
-  for (const dflash::SeqsList l : {dflash::SeqsList{kM, kernels::dflash::kSeqs}, {kRowsMost, kernels::dflash::kSeqsWide}})
-    if (seqs_ > 1 && std::filesystem::exists(kernels::path("muse_df_prep" + rows_form(l) + (tw > 1u ? "_TP" : ""))))
-      rows_forms_.push_back(l);
+  const auto held = [&](const dflash::SeqsList& l) {
+    return seqs_ > 1 && std::filesystem::exists(kernels::path("muse_df_prep" + rows_form(l) + (tw > 1u ? "_TP" : "")));
+  };
+  // sixteen requests' rings in the 32 rows: the attention part and the selector bind them (the prep and the reduce
+  // read only the row table, so they are the eight-ring list's)
+  const bool most = tw > 1u && std::filesystem::exists(kernels::path("muse_df_attn_part" + rows_form(kRowsForms[2]) + "_TP")) &&
+                    std::filesystem::exists(kernels::path("muse_df_select" + rows_form(kRowsForms[2])));
+  rows_table_of_ = draft_table(tw, seqs_, held(kRowsForms[0]), held(kRowsForms[1]), most);
   const uint32_t rows = seqs_ > 1 ? kRowsMost : kM;
   resid_ = alloc_dev(nullptr, size_t(rows) * H * 4);
   h_ = alloc_dev(nullptr, size_t(rows) * H * 4);
@@ -294,19 +322,18 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
   cand_ = alloc_dev(nullptr, size_t(rows - 1) * 16 * 4);
   unary_ = alloc_dev(nullptr, size_t(rows - 1) * 16 * 4);
   if (tr == 0u) hid_ = alloc_dev(nullptr, size_t(rows) * rank * 4);
+  if (tr == 0u && target_.pairs) hid_host_ = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, hid_->size());
   if (seqs_ > 1) {
-    const auto shared = [&](size_t bytes) {
-      auto m = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Shared, bytes);
-      std::memset(m->ptr(), 0, bytes);
-      device_bytes_ += bytes;
-      return m;
-    };
-    rows_table_ = shared(rows_table_bytes());
-    rows_ids_ = shared(size_t(kRowsCur + kRowsMost) * 4);
+    rows_table_host_ = host(rows_table_bytes());
+    rows_table_ = alloc_dev(nullptr, rows_table_bytes());
+    rows_ids_host_ = host(size_t(kRowsCur + kRowsMost) * 4);
+    rows_ids_ = alloc_dev(rows_ids_host_->ptr(), rows_ids_host_->size());
     rows_block_.assign(seqs_, 0);
+    rows_row0_.assign(seqs_, 0);
     if (tr == 0u) {
-      rows_cur_ = shared(size_t(kernels::dflash::kSeqsWide) * kRowsCtl);
-      rows_out_ = shared(size_t(kernels::dflash::kSeqsWide) * sizeof(dflash::DFlashDraftOut));
+      rows_cur_ = alloc_dev(nullptr, size_t(kernels::dflash::kSeqsMost) * kRowsCtl);
+      rows_out_host_ = host(size_t(kernels::dflash::kSeqsMost) * sizeof(dflash::DFlashDraftOut));
+      rows_out_ = alloc_dev(rows_out_host_->ptr(), rows_out_host_->size());
     }
   }
   if (tw > 1u) {
@@ -324,18 +351,25 @@ MuseDFlash::MuseDFlash(l0::Context& ctx, l0::Queue& q, l0::CmdList& imm, const s
   pf_f32_ = alloc_dev(nullptr, size_t(kPfBatch) * std::max(H, 2 * kv_n_loc) * 4);
   pf_x_ = alloc_dev(nullptr, size_t(kPfBatch) * H * 2);
 
-  project_lists_.reserve(seqs_);
   for (uint32_t s = 0; s < seqs_; ++s) {
     slot_ = s;
     reset();
-    project_lists_.push_back(l0::CmdList::regular(ctx_));
-    record_project_list(s);
   }
+  const uint32_t halves = seqs_ > 1 ? 2 : 1;
+  for (ProjectLists& p : rows_kv_)
+    for (uint32_t half = 0; half < halves; ++half)
+      for (uint32_t M : {8u, kM}) {
+        p.lists.push_back(l0::CmdList::regular(ctx_));
+        record_project_kv(p.lists.back(), static_cast<char*>(step_taps_->ptr()) + size_t(half) * kM * fc_k * 2, M,
+                          static_cast<char*>(kv_->ptr()) + step_row_at(half * kM));
+        p.lists.back().close();
+      }
+  lists_split_ = down_split(false);
   if (tw == 1u) {
     draft_lists_.reserve(seqs_);
     for (uint32_t s = 0; s < seqs_; ++s) {
       draft_lists_.push_back(l0::CmdList::regular(ctx_));
-      record_draft_list(s);
+      record_draft_list(draft_lists_.back(), s);
     }
   }
   slot_ = 0;
@@ -350,17 +384,19 @@ void MuseDFlash::reset_tp_crossings() {
   if (topk_box_) imm_.fill(topk_box_->ptr(), 0u, topk_box_->size());
 }
 
-void MuseDFlash::finish_tp_init(void* peer_tp_landing, void* peer_topk_box, uint32_t spin_limit) {
+void MuseDFlash::finish_tp_init(void* peer_tp_landing, void* peer_topk_box) {
   peer_tp_landing_ = peer_tp_landing;
   peer_topk_box_ = peer_topk_box;
-  spin_limit_ = spin_limit;
   reset_tp_crossings();
   draft_lists_.clear();
+  draft_lists_other_.clear();
   draft_lists_.reserve(seqs_);
+  lists_split_ = split_now_ = down_split(false);
   for (uint32_t s = 0; s < seqs_; ++s) {
     draft_lists_.push_back(l0::CmdList::regular(ctx_));
-    record_draft_list(s);
+    record_draft_list(draft_lists_.back(), s);
   }
+  split_now_ = 3;
 }
 
 void MuseDFlash::select_slot(uint32_t slot) {
@@ -371,9 +407,16 @@ void MuseDFlash::select_slot(uint32_t slot) {
 void MuseDFlash::launch_sm_fq4_raw(l0::CmdList& L, const void* codes, const void* scale, const void* offset,
                                    uint32_t K, uint32_t ld_n, const void* A, void* C, uint32_t M, uint32_t N,
                                    uint32_t n_off) {
-  const bool ks3 = (K == 9984u && ld_n == 6656u);
-  const char* bin = ks3 ? (M <= 8 ? "muse_sm_fq4_KS3_M8" : "muse_sm_fq4_KS3_M16")
-                        : (M <= 8 ? "muse_sm_fq4_M8" : "muse_sm_fq4");
+  // `down` on a card of two (9,984 into 6,656): the K split of 3, or of 4 in the list being recorded (down_split)
+  const bool ks3 = K == 9984u && ld_n == 6656u && split_now_ == 3u;
+  // 17 to 32 rows are one launch of the linears' forms for them (launch_rows_fq4: where the build holds both), the same
+  // ten arguments and each row's bits those of the 16-row launch at the same K split; where it also holds the form of
+  // two 16-column tiles a sub-group, that at the shapes with tiles enough (one card's, and on two the 6,656 outputs)
+  const char* bin = ks3 ? (M <= 8 ? "muse_sm_fq4_KS3_M8" : M <= kM ? "muse_sm_fq4_KS3_M16" : kRows32Bins[0])
+                        : (M <= 8 ? "muse_sm_fq4_M8" : M <= kM ? "muse_sm_fq4" : kRows32Bins[1]);
+  static const bool pairs = std::filesystem::exists(kernels::path(kRows32Pairs));
+  const bool paired = pairs && M > kM && !ks3 && N % 32u == 0u && (target_.tp_world == 1u || N == 6656u);
+  if (paired) bin = kRows32Pairs;
   l0::Kernel& k = kernel(bin, "muse_sm_fq4");
   k.group_size(ks3 ? 48u : 64u);
   k.arg_ptr(0, A);
@@ -386,7 +429,21 @@ void MuseDFlash::launch_sm_fq4_raw(l0::CmdList& L, const void* codes, const void
   k.arg(7, N);
   k.arg(8, n_off);
   k.arg(9, ld_n);
-  L.launch(k, N / 16, 1, 1);
+  L.launch(k, N / (paired ? 32 : 16), 1, 1);
+}
+
+bool MuseDFlash::rows32_held() {
+  static const bool wide = std::ranges::all_of(kRows32Bins, [](const char* b) {
+    return std::filesystem::exists(kernels::path(b));
+  });
+  return wide;
+}
+
+uint32_t MuseDFlash::linear_rows() { return rows32_held() ? linear_rows_most_ : kM; }
+
+uint32_t MuseDFlash::down_split(bool several) {
+  if (down_split_ != 0) return down_split_;
+  return several && rows32_held() ? 4 : 3;
 }
 
 void MuseDFlash::launch_sm_fq4(l0::CmdList& L, const Fq4Linear& w, const void* A, void* C, uint32_t M, uint32_t N,
@@ -407,8 +464,24 @@ void MuseDFlash::launch_sm_bf16(l0::CmdList& L, const void* B, const void* A, vo
   L.launch(k, N / 16, 1, 1);
 }
 
-void MuseDFlash::record_draft_list(uint32_t slot) {
-  l0::CmdList& L = draft_lists_[slot];
+// The sum of the two cards' 16 rows of a linear: a work-group a row where the build holds that kernel, else
+// muse_df_mail_sum (256 columns of a row a work-group): the same words in the same places of the box.
+l0::Kernel& MuseDFlash::mail_sum() {
+  sum_row_ = std::filesystem::exists(kernels::path("muse_df_sum_row_TP"));
+  l0::Kernel& k = sum_row_ ? kernel("muse_df_sum_row_TP", "muse_df_sum_row") : kernel("muse_df_embed_TP", "muse_df_mail_sum");
+  k.group_size(sum_row_ ? uint32_t(d_.hidden) / 8u : 128u);
+  return k;
+}
+
+// The 16 best of each 4,096-logit chunk of a row: df_topk.cl's first stage, or, where the build holds it, the one that
+// finds a threshold first (df_candidate.cl): the same pairs in another order, which the second stage does not read.
+l0::Kernel& MuseDFlash::topk_stage1(const std::string& topk_bin) {
+  const char* top16 = target_.tp_world > 1u ? "muse_df_top16_TP" : "muse_df_top16";
+  if (std::filesystem::exists(kernels::path(top16))) return kernel(top16, "df_candidate_select1");
+  return kernel(topk_bin, "df_topk_stage1");
+}
+
+void MuseDFlash::record_draft_list(l0::CmdList& L, uint32_t slot) {
   const uint32_t tw = target_.tp_world, tr = target_.tp_rank;
   const bool tp = tw > 1u;
   const uint32_t H = d_.hidden, I_loc = d_.inter / tw;
@@ -448,16 +521,15 @@ void MuseDFlash::record_draft_list(uint32_t slot) {
   };
   auto launch_conv_add = [&](const void* base) {
     if (tp) {
-      l0::Kernel& km = kernel("muse_df_embed_TP", "muse_df_mail_sum");
-      km.group_size(128);
+      l0::Kernel& km = mail_sum();
       km.arg_ptr(0, gout_->ptr());
       km.arg_ptr(1, peer_tp_landing_);
       km.arg_ptr(2, tp_landing_->ptr());
       km.arg_ptr(3, tp_ctr_->ptr());
       km.arg_ptr(4, target_.tp_state);
-      km.arg(5, spin_limit_);
+      km.arg(5, tp::spin_rounds(tp::Wait::Word));
       km.arg(6, tr);
-      L.launch(km, H / 256u, kM, 1);
+      L.launch(km, sum_row_ ? 1u : H / 256u, kM, 1);
     }
     l0::Kernel& k = kernel(prep_bin, "df_conv_add");
     k.group_size(256);
@@ -556,7 +628,7 @@ void MuseDFlash::record_draft_list(uint32_t slot) {
                     mask_rows_x, logits_->ptr(), kR, target_.head_N, 0);
   const std::string topk_bin = tp ? ("muse_df_topk_B" + std::to_string(tr * target_.head_N)) : "muse_df_topk";
   {
-    l0::Kernel& k1 = kernel(topk_bin, "df_topk_stage1");
+    l0::Kernel& k1 = topk_stage1(topk_bin);
     k1.group_size(256);
     k1.arg_ptr(0, logits_->ptr());
     k1.arg_ptr(1, tpart_->ptr());
@@ -592,7 +664,7 @@ void MuseDFlash::record_draft_list(uint32_t slot) {
     km.arg_ptr(2, topk_box_->ptr());
     km.arg_ptr(3, topk_ctr_->ptr());
     km.arg_ptr(4, target_.tp_state);
-    km.arg(5, spin_limit_);
+    km.arg(5, tp::spin_rounds(tp::Wait::Word));
     L.launch(km, kR, 1, 1);
   }
   {
@@ -608,14 +680,16 @@ void MuseDFlash::record_draft_list(uint32_t slot) {
     ks.arg_ptr(7, out_->ptr());
     L.launch(ks, 1, 1, 1);
   }
+  if (hid_host_) L.copy(hid_host_->ptr(), hid_->ptr(), size_t(kM) * rank * 4);
   if (tp) L.copy(target_.tp_state_host, target_.tp_state, target_.tp_state_bytes);
   L.close();
 }
 
 void MuseDFlash::launch_rows_fq4(l0::CmdList& L, const Fq4Linear& w, const void* A, void* C, uint32_t M, uint32_t N) {
-  for (uint32_t r = 0; r < M; r += kM)
+  const uint32_t most = linear_rows();   // a launch's rows: the weights are read once a launch
+  for (uint32_t r = 0; r < M; r += most)
     launch_sm_fq4(L, w, static_cast<const char*>(A) + size_t(r) * w.K * 2, static_cast<char*>(C) + size_t(r) * N * 4,
-                  std::min(kM, M - r), N);
+                  std::min(most, M - r), N);
 }
 
 void MuseDFlash::launch_rows_bf16(l0::CmdList& L, const void* B, const void* A, void* C, uint32_t M, uint32_t K,
@@ -635,11 +709,16 @@ void MuseDFlash::record_draft_rows(RowsList& r) {
   const uint32_t kproj_n = d_.kproj_n(), rank = d_.sel_rank, h_groups = (H + 255u) / 256u;
   const size_t ring_layer_bytes = size_t(kDflashRing) * kv_n_loc * 2;
   const float attn_scale = float(1.0 / std::sqrt(double(d_.head_dim)));
+  // the kernels that bind a ring or a Control a block are the list's own; the rest read only the row table and are
+  // the eight-ring list's at sixteen blocks
   const std::string form = rows_form({M, B}), card = form + (tp ? "_TP" : "");
-  const std::string prep = "muse_df_prep" + card;
+  const std::string by_table = rows_form({M, std::min(B, kernels::dflash::kSeqsWide)}) + (tp ? "_TP" : "");
+  const std::string prep = "muse_df_prep" + by_table;
   void* const seqs = rows_table_->ptr();
   const auto at = [](void* p, size_t bytes) { return static_cast<void*>(static_cast<char*>(p) + bytes); };
 
+  L.copy(rows_table_->ptr(), rows_table_host_->ptr(), rows_table_->size());
+  L.copy(rows_ids_->ptr(), rows_ids_host_->ptr(), rows_ids_->size());
   // each row's embedding: a request's anchor in its first row, the mask token's in the others
   for (uint32_t m = 0; m < M; ++m) {
     l0::Kernel& k = kernel("muse_df_embed", "muse_df_embed");
@@ -674,16 +753,15 @@ void MuseDFlash::record_draft_rows(RowsList& r) {
   };
   const auto conv_add = [&](const l0::Mem& base) {
     for (uint32_t b = 0; tp && b < M / kM; ++b) {
-      l0::Kernel& k = kernel("muse_df_embed_TP", "muse_df_mail_sum");
-      k.group_size(128);
+      l0::Kernel& k = mail_sum();
       k.arg_ptr(0, at(gout_->ptr(), size_t(b) * kM * H * 4));
       k.arg_ptr(1, at(peer_tp_landing_, b * mail_bytes(H)));
       k.arg_ptr(2, at(tp_landing_->ptr(), b * mail_bytes(H)));
       k.arg_ptr(3, at(tp_ctr_->ptr(), size_t(b) * (H / 256) * kM * 4));
       k.arg_ptr(4, target_.tp_state);
-      k.arg(5, spin_limit_);
+      k.arg(5, tp::spin_rounds(tp::Wait::Word));
       k.arg(6, tr);
-      L.launch(k, H / 256u, kM, 1);
+      L.launch(k, sum_row_ ? 1u : H / 256u, kM, 1);
     }
     l0::Kernel& k = kernel(prep, "df_conv_add");
     k.group_size(256);
@@ -725,7 +803,7 @@ void MuseDFlash::record_draft_rows(RowsList& r) {
       L.launch(k, kv_heads_loc, kDflashRing / kAttnPb, B);
     }
     {
-      l0::Kernel& k = kernel("muse_df_attn_reduce" + card, "df_attn_reduce");
+      l0::Kernel& k = kernel("muse_df_attn_reduce" + by_table, "df_attn_reduce");
       k.group_size(d_.head_dim);
       k.arg_ptr(0, seqs);
       k.arg_ptr(1, part_->ptr());
@@ -754,12 +832,12 @@ void MuseDFlash::record_draft_rows(RowsList& r) {
 
   norm(final_norm_->ptr());
   const uint32_t R = M - 1;   // the head over rows 1 .. M - 1
-  for (uint32_t h = 0; h < R; h += kM)
+  for (uint32_t h = 0, most = linear_rows(); h < R; h += most)
     launch_sm_fq4_raw(L, target_.head_codes, target_.head_scale, target_.head_offset, target_.head_K, target_.head_N,
                       at(x_->ptr(), size_t(1 + h) * H * 2), at(logits_->ptr(), size_t(h) * target_.head_N * 4),
-                      std::min(kM, R - h), target_.head_N, 0);
+                      std::min(most, R - h), target_.head_N, 0);
   const std::string topk_bin = tp ? ("muse_df_topk_B" + std::to_string(tr * target_.head_N)) : "muse_df_topk";
-  l0::Kernel& k1 = kernel(topk_bin, "df_topk_stage1");
+  l0::Kernel& k1 = topk_stage1(topk_bin);
   k1.group_size(256);
   k1.arg_ptr(0, logits_->ptr());
   k1.arg_ptr(1, tpart_->ptr());
@@ -782,7 +860,7 @@ void MuseDFlash::record_draft_rows(RowsList& r) {
     k.arg_ptr(3, at(topk_ctr_->ptr(), size_t(b) * kR * 4));
     if (tr == 0u) {
       k.arg_ptr(4, target_.tp_state);
-      k.arg(5, spin_limit_);
+      k.arg(5, tp::spin_rounds(tp::Wait::Word));
     }
     L.launch(k, std::min(kR, R - h), 1, 1);
   }
@@ -800,68 +878,97 @@ void MuseDFlash::record_draft_rows(RowsList& r) {
     k.arg_ptr(4 + B, pred_->ptr());
     k.arg_ptr(5 + B, succ_->ptr());
     L.launch(k, B, 1, 1);
+    L.copy(rows_out_host_->ptr(), rows_out_->ptr(), rows_out_->size());
   }
+  if (hid_host_) L.copy(hid_host_->ptr(), hid_->ptr(), size_t(M) * rank * 4);
   if (tp) L.copy(target_.tp_state_host, target_.tp_state, target_.tp_state_bytes);
   L.close();
 }
 
 uint32_t MuseDFlash::pass_rows(const std::vector<uint32_t>& ks) const {
-  std::vector<uint32_t> need;
+  if (ks.size() > seqs_ || rows_table_of_.lists.empty()) return 0;
+  std::vector<DraftAsk> asks;   // which requests they are does not enter: a list binds any of them
   for (uint32_t k : ks) {
-    if (k == 0 || k > kRowsDraftMost) return false;
-    need.push_back(k + 1);
+    if (k == 0 || k > kRowsDraftMost) return 0;
+    asks.push_back({uint32_t(asks.size()), k + 1});
   }
-  return need.empty() ? 0 : dflash::pack_rows(need, rows_forms_).rows;
+  const std::vector<DraftPass> p = draft_passes(rows_table_of_, asks);
+  return p.size() == 1 ? rows_table_of_.lists[p[0].list].rows : 0;
 }
 
-l0::CmdList& MuseDFlash::prepare_draft_rows(const std::vector<SlotDraft>& runs) {
-  std::vector<uint32_t> need, slots;
+MuseDFlash::RowsPass MuseDFlash::rows_pass(const std::vector<SlotDraft>& runs) const {
+  std::vector<DraftAsk> asks;
+  std::vector<uint32_t> slots;
   for (const SlotDraft& r : runs) {
     if (r.slot >= seqs_ || std::ranges::find(slots, r.slot) != slots.end())
       throw std::invalid_argument("muse dflash: draft_rows slot out of range or given twice");
     if (r.k == 0 || r.k > kRowsDraftMost) throw std::invalid_argument("muse dflash: draft_rows k must be in 1..7");
-    need.push_back(r.k + 1);
+    asks.push_back({r.slot, r.k + 1});
     slots.push_back(r.slot);
   }
-  const dflash::RowsPack pack = dflash::pack_rows(need, rows_forms_);
-  if (pack.rows == 0) throw std::invalid_argument("muse dflash: no list takes the draft_rows blocks");
-  const uint32_t blocks = pack.rows == kRowsMost ? kernels::dflash::kSeqsWide : kernels::dflash::kSeqs;
+  std::vector<DraftPass> p = draft_passes(rows_table_of_, asks);
+  if (p.size() != 1) throw std::invalid_argument("muse dflash: no list takes the draft_rows blocks");
+  const DraftList& list = rows_table_of_.lists[p[0].list];
+  const uint32_t rows = list.rows;
+  const uint32_t blocks = list.holds > kernels::dflash::kSeqsWide ? kernels::dflash::kSeqsMost
+                          : rows == kRowsMost                     ? kernels::dflash::kSeqsWide
+                                                                  : kernels::dflash::kSeqs;
   // the list whose blocks are these requests, the others' places taken by the lowest requests left
   std::ranges::sort(slots);
   for (uint32_t s = 0; slots.size() < blocks && s < seqs_; ++s)
     if (std::ranges::find(slots, s) == slots.end()) slots.push_back(s);
   std::ranges::sort(slots);
   slots.resize(blocks, 0u);   // fewer requests than blocks: rings no row reads
-  auto it = std::ranges::find_if(rows_lists_, [&](const auto& l) { return l->M == pack.rows && l->slots == slots; });
+  return {std::move(p[0]), rows, std::move(slots)};
+}
+
+l0::CmdList& MuseDFlash::draft_rows_list(const RowsPass& pass) {
+  const std::vector<uint32_t>& slots = pass.slots;
+  auto it = std::ranges::find_if(rows_lists_, [&](const auto& l) {
+    return l->M == pass.rows && l->slots == slots && l->linear_rows == linear_rows() && l->down_split == down_split(true);
+  });
   if (it == rows_lists_.end()) {
-    rows_lists_.push_back(std::make_unique<RowsList>(RowsList{pack.rows, blocks, slots, l0::CmdList::regular(ctx_)}));
+    // no pass is in flight here; sixteen requests have more sets of eight than are worth keeping
+    if (rows_lists_.size() >= kRowsLists) rows_lists_.erase(rows_lists_.begin());
+    rows_lists_.push_back(std::make_unique<RowsList>(
+        RowsList{pass.rows, uint32_t(slots.size()), linear_rows(), down_split(true), slots, l0::CmdList::regular(ctx_)}));
     it = rows_lists_.end() - 1;
+    split_now_ = (*it)->down_split;
     record_draft_rows(**it);
+    split_now_ = 3;
+  } else {
+    std::rotate(it, it + 1, rows_lists_.end());   // the list used last at the end
+    it = rows_lists_.end() - 1;
   }
-  std::vector<dflash::SeqsBlock> b;
-  auto* ids = static_cast<uint32_t*>(rows_ids_->ptr()) + kRowsCur;
-  std::fill(ids, ids + kRowsMost, d_.mask_id);
-  for (size_t i = 0; i < runs.size(); ++i) {
-    const SlotDraft& r = runs[i];
-    const uint32_t z = uint32_t(std::ranges::find(slots, r.slot) - slots.begin());
-    rows_block_[r.slot] = z;
-    ids[pack.row0[i]] = r.anchor;
-    b.push_back({z, pack.row0[i], need[i], r.pos, r.k, r.anchor, r.temperature, uint32_t(r.seed), uint32_t(r.seed >> 32)});
-  }
-  dflash::fill_seqs_table(static_cast<uint32_t*>(rows_table_->ptr()), pack.rows, blocks, b);
   return (*it)->list;
+}
+
+void MuseDFlash::draft_rows_fill(const RowsPass& pass, const std::vector<SlotDraft>& runs) {
+  std::vector<dflash::SeqsBlock> b;
+  auto* ids = rows_ids_host_->as<uint32_t>() + kRowsCur;
+  std::fill(ids, ids + kRowsMost, d_.mask_id);
+  for (size_t i = 0; i < runs.size(); ++i) {   // with no runs: a table of no block
+    const SlotDraft& r = runs[pass.pass.blocks[i].ask];
+    const uint32_t row0 = pass.pass.blocks[i].row0;
+    const uint32_t z = uint32_t(std::ranges::find(pass.slots, r.slot) - pass.slots.begin());
+    rows_block_[r.slot] = z;
+    rows_row0_[r.slot] = row0;
+    ids[row0] = r.anchor;
+    b.push_back({z, row0, r.k + 1, r.pos, r.k, r.anchor, r.temperature, uint32_t(r.seed), uint32_t(r.seed >> 32)});
+  }
+  dflash::fill_seqs_table(rows_table_host_->as<uint32_t>(), pass.rows, uint32_t(pass.slots.size()), b);
+}
+
+l0::CmdList& MuseDFlash::prepare_draft_rows(const std::vector<SlotDraft>& runs) {
+  const RowsPass pass = rows_pass(runs);
+  l0::CmdList& list = draft_rows_list(pass);
+  draft_rows_fill(pass, runs);
+  return list;
 }
 
 void MuseDFlash::draft_rows(const std::vector<SlotDraft>& runs) {
   q_.execute(prepare_draft_rows(runs), &fence_);
   fence_.wait();
-}
-
-void MuseDFlash::record_project_list(uint32_t slot) {
-  l0::CmdList& L = project_lists_[slot];
-  record_project_kv(L, commit_taps_ ? commit_taps_->ptr() : step_taps_->ptr(), kM, kv_->ptr());
-  record_ctx_store(L, dctl_->ptr(), slot, 0);
-  L.close();
 }
 
 // `M` tap rows -> each layer's k||v rows in `kv` (16 rows a layer).
@@ -881,9 +988,8 @@ void MuseDFlash::record_project_kv(l0::CmdList& L, const void* taps, uint32_t M,
     L.launch(k, 1, M, 1);
   }
   // 2. Per-layer k||v slice of sharded qkv_proj -> kv[l][16][2 * kv_n_loc] fp32
-  const size_t kv_layer_bytes = size_t(kM) * 2 * kv_n_loc * 4;
   for (uint32_t l = 0; l < d_.layers; ++l) {
-    void* kv_l = static_cast<char*>(kv) + size_t(l) * kv_layer_bytes;
+    void* kv_l = static_cast<char*>(kv) + step_row(0, l, d_.layers) * step_row_bytes();
     launch_sm_fq4(L, layers_[l].qkv, x_->ptr(), kv_l, M, 2 * kv_n_loc, q_n_loc);
   }
 }
@@ -891,12 +997,11 @@ void MuseDFlash::record_project_kv(l0::CmdList& L, const void* taps, uint32_t M,
 // 3. df_ctx_store: k_norm + RoPE + store kv_'s rows row_off + r, r < proj_n, into ring slot (proj_pos + r) % 2048.
 // Rows 16 to 31 of a row step lie behind the first 16 rows of all layers.
 void MuseDFlash::record_ctx_store(l0::CmdList& L, const void* ctl, uint32_t slot, uint32_t row_off) {
-  const uint32_t tw = target_.tp_world, kv_n_loc = d_.kv_n() / tw;
+  const uint32_t tw = target_.tp_world;
   l0::Kernel& k = kernel(tw > 1u ? "muse_df_prep_M16_TP" : "muse_df_prep_M16", "df_ctx_store");
   k.group_size(d_.head_dim);
   k.arg_ptr(0, ctl);
-  const size_t row = size_t(row_off / kM) * d_.layers * kM + row_off % kM;
-  k.arg_ptr(1, static_cast<const char*>(kv_->ptr()) + row * 2 * kv_n_loc * 4);
+  k.arg_ptr(1, static_cast<const char*>(kv_->ptr()) + step_row_at(row_off));
   k.arg_ptr(2, qk_norm_->ptr());
   k.arg_ptr(3, inv_freq_->ptr());
   k.arg_ptr(4, ring_k_[slot]->ptr());
@@ -904,55 +1009,92 @@ void MuseDFlash::record_ctx_store(l0::CmdList& L, const void* ctl, uint32_t slot
   L.launch(k, d_.layers * 2 * (d_.kv_heads / tw), kM - row_off % kM, 1);
 }
 
-std::vector<ze_command_list_handle_t>& MuseDFlash::prepare_project_rows(const std::vector<SlotRows>& rows) {
-  if (rows_kv_lists_.empty()) {
-    const size_t taps = size_t(kM) * d_.fc_k(d_.hidden) * 2, kv = kv_->size() / 2;
-    for (uint32_t half : {0u, 1u})
-      for (uint32_t M : {8u, kM}) {
-        rows_kv_lists_.push_back(l0::CmdList::regular(ctx_));
-        record_project_kv(rows_kv_lists_.back(), static_cast<char*>(step_taps_->ptr()) + half * taps, M,
-                          static_cast<char*>(kv_->ptr()) + half * kv);
-        rows_kv_lists_.back().close();
-      }
-  }
-  auto* ctl = static_cast<dflash::DFlashCtl*>(rows_ctl_->ptr());
-  std::array<uint32_t, 2> end{};   // the rows each half of the step projects
-  std::vector<ze_command_list_handle_t> stores;
-  // a request's rows of one half: a control block a slot and half
-  const auto store = [&](uint32_t slot, uint32_t pos, uint32_t n, uint32_t row_off) {
-    const uint32_t half = row_off / kM;
-    end[half] = std::max(end[half], row_off % kM + n);
-    dflash::DFlashCtl* c = ctl + 2 * slot + half;
-    c->proj_pos = pos;
-    c->proj_n = n;
+void MuseDFlash::project_step(uint32_t rows) {
+  // The next step is submitted while this step's projection may still run. A submission rewrites where its lists go on to
+  // at their end, so a list submitted again while it runs leads past what is queued behind it: the lists of two steps
+  // take turns, and those of the step before the last have ended.
+  ProjectLists& p = rows_kv_[kv_turn_ ^= 1];
+  if (std::exchange(p.submitted, false)) p.fence.wait();
+  std::vector<ze_command_list_handle_t> lists;
+  for (uint32_t half = 0; half * kM < rows; ++half)
+    lists.push_back(p.lists.at(2 * half + (rows - half * kM <= 8 ? 0 : 1)).handle());
+  q_.execute(uint32_t(lists.size()), lists.data(), &p.fence);
+  p.submitted = true;
+}
+
+std::vector<void*> MuseDFlash::step_rows() const {
+  std::vector<void*> v;
+  for (uint32_t l = 0; l < d_.layers; ++l)
+    v.push_back(static_cast<char*>(kv_->ptr()) + step_row(0, l, d_.layers) * step_row_bytes());
+  return v;
+}
+
+template <class F>
+void MuseDFlash::for_halves(const SlotRows& r, F&& f) const {
+  if (r.slot >= seqs_ || r.n == 0 || r.n > kM || r.row_off + r.n > (seqs_ > 1 ? kRowsMost : kM))
+    throw std::invalid_argument("muse dflash: commit takes 1 to 16 rows a request, 32 a step");
+  const uint32_t first = std::min(r.n, kM - r.row_off % kM);
+  f(r.slot, r.pos, first, r.row_off);
+  if (first < r.n) f(r.slot, r.pos + first, r.n - first, r.row_off + first);
+}
+
+// a run of a request's rows in one half: its first row's control block
+void MuseDFlash::store_ctl(const std::vector<SlotRows>& rows) {
+  for (const SlotRows& r : rows)
+    for_halves(r, [&](uint32_t, uint32_t pos, uint32_t n, uint32_t row_off) {
+      dflash::DFlashCtl& c = rows_ctl_host_->as<dflash::DFlashCtl>()[row_off];
+      c.proj_pos = pos;
+      c.proj_n = n;
+    });
+}
+
+std::vector<ze_command_list_handle_t> MuseDFlash::store_lists(const std::vector<SlotRows>& rows) {
+  std::vector<ze_command_list_handle_t> stores{rows_ctl_in_.handle()};
+  const auto store = [&](uint32_t slot, uint32_t, uint32_t, uint32_t row_off) {
     const auto key = std::make_pair(slot, row_off);
     auto it = rows_store_lists_.find(key);
     if (it == rows_store_lists_.end()) {
       it = rows_store_lists_.emplace(key, l0::CmdList::regular(ctx_)).first;
-      record_ctx_store(it->second, c, slot, row_off);
+      record_ctx_store(it->second, rows_ctl_->as<dflash::DFlashCtl>() + row_off, slot, row_off);
       it->second.close();
     }
     stores.push_back(it->second.handle());
   };
-  for (const SlotRows& r : rows) {
-    if (r.slot >= seqs_ || r.n == 0 || r.n > kM || r.row_off + r.n > kRowsMost)
-      throw std::invalid_argument("muse dflash: project_rows takes 1 to 16 rows a request, 32 a step");
-    const uint32_t first = std::min(r.n, kM - r.row_off % kM);
-    store(r.slot, r.pos, first, r.row_off);
-    if (first < r.n) store(r.slot, r.pos + first, r.n - first, r.row_off + first);
-  }
-  rows_handles_.clear();
-  for (uint32_t half : {0u, 1u})
-    if (end[half] != 0) rows_handles_.push_back(rows_kv_lists_[2 * half + (end[half] <= 8 ? 0 : 1)].handle());
-  rows_handles_.insert(rows_handles_.end(), stores.begin(), stores.end());
-  return rows_handles_;
+  for (const SlotRows& r : rows) for_halves(r, store);
+  return stores;
 }
 
-void MuseDFlash::project_rows(const std::vector<SlotRows>& rows) {
+void MuseDFlash::commit(const std::vector<SlotRows>& rows) {
   if (rows.empty()) return;
-  auto& lists = prepare_project_rows(rows);
-  q_.execute(uint32_t(lists.size()), lists.data(), &fence_);
-  fence_.wait();
+  commit_wait();   // its lists read the control blocks written here
+  store_ctl(rows);
+  std::vector<ze_command_list_handle_t> stores = store_lists(rows);
+  q_.execute(uint32_t(stores.size()), stores.data(), &commit_fence_);
+  committing_ = true;
+}
+
+std::vector<ze_command_list_handle_t> MuseDFlash::behind_lists(const std::vector<SlotRows>& most,
+                                                               const std::vector<SlotDraft>& runs) {
+  commit_wait();   // a list runs again only once it has ended
+  std::vector<ze_command_list_handle_t> h = store_lists(most);
+  h.push_back(draft_rows_list(rows_pass(runs)).handle());
+  return h;
+}
+
+void MuseDFlash::behind_fill(const std::vector<SlotRows>& most, const std::vector<SlotRows>& kept,
+                             const std::vector<SlotDraft>& runs, bool none) {
+  for (const SlotRows& r : most)
+    for_halves(r, [&](uint32_t, uint32_t, uint32_t, uint32_t row_off) {
+      rows_ctl_host_->as<dflash::DFlashCtl>()[row_off].proj_n = 0;
+    });
+  if (!none) store_ctl(kept);
+  draft_rows_fill(rows_pass(runs), none ? std::vector<SlotDraft>{} : runs);
+}
+
+void MuseDFlash::commit_wait() {
+  if (!committing_) return;
+  committing_ = false;
+  commit_fence_.wait();
 }
 
 l0::CmdList& MuseDFlash::prepare_draft(uint32_t anchor, uint32_t pos, uint32_t k, float temperature, uint64_t seed) {
@@ -971,7 +1113,15 @@ l0::CmdList& MuseDFlash::prepare_draft(uint32_t anchor, uint32_t pos, uint32_t k
   dc->temperature = temperature;
   dc->seed_lo = uint32_t(seed);
   dc->seed_hi = uint32_t(seed >> 32);
-  return draft_lists_[slot_];
+  if (down_split(false) == lists_split_) return draft_lists_[slot_];
+  // a split asked for after the lists were recorded (tests): the request's list at it, recorded when first used
+  const auto [it, fresh] = draft_lists_other_.try_emplace({slot_, down_split(false)}, l0::CmdList::regular(ctx_));
+  if (fresh) {
+    split_now_ = down_split(false);
+    record_draft_list(it->second, slot_);
+    split_now_ = 3;
+  }
+  return it->second;
 }
 
 const dflash::DFlashDraftOut& MuseDFlash::draft(uint32_t anchor, uint32_t pos, uint32_t k, float temperature,
@@ -982,34 +1132,16 @@ const dflash::DFlashDraftOut& MuseDFlash::draft(uint32_t anchor, uint32_t pos, u
   return *static_cast<const dflash::DFlashDraftOut*>(out_->ptr());
 }
 
-l0::CmdList& MuseDFlash::prepare_project_commit(uint32_t pos, uint32_t n, uint32_t row_off) {
-  if (n == 0 || n > kM || row_off + n > kM) throw std::invalid_argument("muse dflash: project_commit range > 16");
-  if (commit_taps_) {
-    const size_t row_bytes = size_t(d_.fc_k(d_.hidden)) * 2;
-    imm_.copy(commit_taps_->ptr(), static_cast<const char*>(step_taps_->ptr()) + size_t(row_off) * row_bytes,
-              size_t(n) * row_bytes);
-  }
-  auto* dc = static_cast<dflash::DFlashCtl*>(dctl_->ptr());
-  dc->proj_pos = pos;
-  dc->proj_n = n;
-  return project_lists_[slot_];
+void* MuseDFlash::pf_taps_ptr(uint32_t lane, uint32_t row) const {
+  const size_t rows = size_t(lane) * pass_tap_rows(seqs_, target_.tp_world) + row;
+  return static_cast<uint8_t*>(pf_taps_->ptr()) + rows * d_.fc_k(d_.hidden) * 2;
 }
 
-void MuseDFlash::project_commit(uint32_t pos, uint32_t n, uint32_t row_off) {
+void MuseDFlash::project_prefill(uint32_t pos0, uint32_t n, uint32_t lane, uint32_t row, uint32_t snap) {
   if (n == 0) return;
-  l0::CmdList& L = prepare_project_commit(pos, n, row_off);
-  q_.execute(L, &fence_);
-  fence_.wait();
-}
-
-void* MuseDFlash::pf_taps_ptr(uint32_t lane) const {
-  const size_t stride = size_t(kDflashRing) * d_.fc_k(d_.hidden) * 2;
-  return static_cast<uint8_t*>(pf_taps_->ptr()) + size_t(lane) * stride;
-}
-
-void MuseDFlash::project_prefill(uint32_t pos0, uint32_t n, uint32_t lane) {
-  if (n == 0) return;
-  if (n > kDflashRing) throw std::invalid_argument("muse dflash: project_prefill n > 2048");
+  const bool inside = snap >= pos0 && snap < pos0 + n;   // else the point is another part's of the run, or none
+  if (inside && snap != 0 ? snap - pos0 > kDflashRing || pos0 + n - snap > kSnapRows : n > kDflashRing)
+    throw std::invalid_argument("muse dflash: project_prefill of " + std::to_string(n) + " rows");
   const uint32_t tw = target_.tp_world;
   const char* wide_bin = tw > 1u ? "muse_df_proj_wide_TP" : "muse_df_proj_wide";
   const uint32_t H = d_.hidden, q_n_loc = d_.q_n() / tw, kv_n_loc = d_.kv_n() / tw;
@@ -1019,9 +1151,15 @@ void MuseDFlash::project_prefill(uint32_t pos0, uint32_t n, uint32_t lane) {
   const uint32_t unscaled = 0u;
 
   l0::CmdList L = l0::CmdList::regular(ctx_);
-  for (uint32_t off = 0; off < n; off += kPfBatch) {
-    const uint32_t rows = std::min(kPfBatch, n - off);
-    const void* taps_off = static_cast<const char*>(pf_taps_ptr(lane)) + size_t(off) * fc_k * 2;
+  for (uint32_t off = 0, rows = 0; off < n; off += rows) {
+    rows = std::min(kPfBatch, n - off);
+    if (pos0 + off < snap) rows = std::min(rows, snap - (pos0 + off));   // a batch ends at the point
+    if (snap != 0 && pos0 + off == snap)
+      for_kept(snap, [&](bool v, size_t at, size_t kept, size_t bytes) {
+        L.copy(static_cast<char*>(ring_kept_[slot_]->ptr()) + kept,
+               static_cast<const char*>((v ? ring_v_ : ring_k_)[slot_]->ptr()) + at, bytes);
+      });
+    const void* taps_off = pf_taps_ptr(lane, row + off);
     if (rows <= kM) {
       // Short tail (<= 16 rows): muse_sm_fq4 writes fp32 directly.
       launch_sm_fq4(L, fc_, taps_off, pf_f32_->ptr(), rows, H);
@@ -1107,19 +1245,28 @@ void MuseDFlash::project_prefill(uint32_t pos0, uint32_t n, uint32_t lane) {
   fence_.wait();
 }
 
-void MuseDFlash::reset() {
-  imm_.fill(ring_k_[slot_]->ptr(), 0u, ring_k_[slot_]->size());
-  imm_.fill(ring_v_[slot_]->ptr(), 0u, ring_v_[slot_]->size());
+void MuseDFlash::reset() { empty_ring(slot_); }
+
+void MuseDFlash::empty_ring(uint32_t slot) {
+  commit_wait();
+  imm_.fill(ring_k_[slot]->ptr(), 0u, ring_k_[slot]->size());
+  imm_.fill(ring_v_[slot]->ptr(), 0u, ring_v_[slot]->size());
 }
 
-void MuseDFlash::save_ring(void* host, l0::CmdList* copy_list) {
+void MuseDFlash::save_ring(void* host, l0::CmdList* copy_list, uint32_t kept) {
+  commit_wait();
   l0::CmdList& c = copy_list ? *copy_list : imm_;
   auto* dst = static_cast<uint8_t*>(host);
   c.copy(dst, ring_k_[slot_]->ptr(), ring_k_[slot_]->size());
   c.copy(dst + ring_k_[slot_]->size(), ring_v_[slot_]->ptr(), ring_v_[slot_]->size());
+  if (kept != 0)   // in list order: over the rows the call wrote behind the point
+    for_kept(kept, [&](bool v, size_t at, size_t from, size_t bytes) {
+      c.copy(dst + (v ? ring_k_[slot_]->size() : 0) + at, static_cast<const char*>(ring_kept_[slot_]->ptr()) + from, bytes);
+    });
 }
 
 void MuseDFlash::load_ring(const void* host, l0::CmdList* copy_list) {
+  commit_wait();
   l0::CmdList& c = copy_list ? *copy_list : imm_;
   const auto* src = static_cast<const uint8_t*>(host);
   c.copy(ring_k_[slot_]->ptr(), src, ring_k_[slot_]->size());

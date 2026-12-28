@@ -31,6 +31,11 @@
 //   muse_kv_widen(kc, vc, kv_so, wk, wv, depth)           grid (ceil(depth/16), KV_HEADS), WG 256  one-pass 4-bit -> bf16
 //                                                                               widen of a global layer's K/V cache
 //   muse_silu_table(tab) / muse_sig_table(tab)            grid (256, 1), WG 256  one-time 65536-entry LUTs over bf16
+//
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line), a global layer's builds:
+// the cache is the layer's pool of pages, and muse_attn_prep and muse_kv_widen take the page table as a last argument,
+// `pages`: position p of a slot is cache row pages[(slot x CTRL_KV_STRIDE + p) / KV_PAGED] x KV_PAGED + p % KV_PAGED
+// (muse_kv_widen: of the request whose part of the table it is given). The values are the flat cache's.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL FP_CONTRACT OFF
@@ -70,6 +75,15 @@
 #endif
 #ifndef RING
 #define RING 0
+#endif
+#if defined(KV_PAGED) && WINDOW != 0
+#error "muse_prep KV_PAGED: a global layer's cache"
+#endif
+#ifdef KV_PAGED
+#define PAGES_ARG , __global const uint* restrict pages
+#define CACHE_ROW(p) ((size_t)pages[(p) / KV_PAGED] * KV_PAGED + (p) % KV_PAGED)
+#else
+#define PAGES_ARG
 #endif
 #define HD 128
 #define Q_N (Q_HEADS * HD)
@@ -389,7 +403,8 @@ __attribute__((intel_reqd_sub_group_size(32)))
 #if WINDOW == 0
 __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const PART_T* restrict part, uint ns,
                              __global uint* restrict kv_so, __global ushort* restrict q,
-                             __global uint* restrict kc, __global uint* restrict vc, __global ushort* restrict g) {
+                             __global uint* restrict kc, __global uint* restrict vc, __global ushort* restrict g
+                             PAGES_ARG) {
 #else
 __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const PART_T* restrict part, uint ns,
                              __global const float* restrict rope, __global ushort* restrict q,
@@ -467,7 +482,11 @@ __kernel void muse_attn_prep(__global const uint* restrict ctrl, __global const 
   const float o = vload_half(0, &ho);
   qc[d] = (uint)clamp(rint(x / s - o), 0.0f, 15.0f);
   barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef KV_PAGED
+  const size_t row = CACHE_ROW(slot * kv_stride + pos);
+#else
   const size_t row = (size_t)slot * kv_stride + pos;
+#endif
   const size_t kh = is_k ? (w - Q_HEADS) : (w - Q_HEADS - KV_HEADS);
   if (d < 16u) {
     const uint b = d * 8u;
@@ -1161,21 +1180,26 @@ __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void muse_kv_widen(__global const uint* restrict kc, __global const uint* restrict vc,
                             __global const uint* restrict kv_so, __global ushort* restrict wk,
-                            __global ushort* restrict wv, uint depth) {
+                            __global ushort* restrict wv, uint depth PAGES_ARG) {
   const uint row = get_group_id(0) * 16u + get_sub_group_id();
   if (row >= depth) return;
   const uint j = get_group_id(1), l = get_sub_group_local_id();
   const size_t base = (size_t)row * KV_HEADS + j;
-  const uint kw = kc[base * 16u + l];
-  const uint kso = kv_so[base * 8u + ((l >> 1) & 3u)];
+#ifdef KV_PAGED
+  const size_t from = CACHE_ROW(row) * KV_HEADS + j;
+#else
+  const size_t from = base;
+#endif
+  const uint kw = kc[from * 16u + l];
+  const uint kso = kv_so[from * 8u + ((l >> 1) & 3u)];
   const float ks = (float)as_half((ushort)(kso & 0xFFFFu)), ko = (float)as_half((ushort)(kso >> 16));
   ushort ko8[8];
 #pragma unroll
   for (uint i = 0; i < 8u; ++i) ko8[i] = rne_bf16(((float)((kw >> (4u * i)) & 0xFu) + ko) * ks);
   vstore8(vload8(0, ko8), 0, wk + base * HD + l * 8u);
 
-  const uint vw = vc[base * 16u + l];
-  const uint vso = kv_so[base * 8u + 4u + (l >> 2)];
+  const uint vw = vc[from * 16u + l];
+  const uint vso = kv_so[from * 8u + 4u + (l >> 2)];
   const float vs = (float)as_half((ushort)(vso & 0xFFFFu)), vo = (float)as_half((ushort)(vso >> 16));
   ushort vo8[8];
 #pragma unroll

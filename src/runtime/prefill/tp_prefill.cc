@@ -38,8 +38,8 @@
 // copied from MtpBuffers::hh row 0), the head's KV (prefill::step_tp_mtp_kv, in passes the card's scratch holds), and
 // the chunk's last hidden back into hh row 0 - Engine::prefill's per-chunk MTP steps. The prompt's head then reads the
 // last row's normed hidden. With a block hook every pair ends on a multiple of the hook's stride (tp_prefill_chunks: a
-// pair's rows rounded up to whole blocks), at the prompt's last block end below its end (a tail of 1: a follow-up turn
-// that rewrites the prompt's last ids restarts there) or at the prompt's end - no 2048-row tail: its 1024-row pairs
+// pair's rows rounded up to whole blocks), at the prompt's last block end below its end, at its grid point (a
+// tail of 1: a follow-up turn that rewrites the prompt's last ids restarts there), or at the prompt's end - no 2048-row tail: its 1024-row pairs
 // over the last 6,144 positions cost Qwen3.8-27B's served 4k prompt ~0.4 s; the hook runs after such a pair has drained on both cards (Control pos = the end, n_active 0)
 // and after the prompt's head, as Engine::prefill's.
 #include <algorithm>
@@ -74,6 +74,7 @@
 #include "runtime/prefill/step.h"
 #include "runtime/prefill/tp_i8_sums.h"
 #include "runtime/qwen4exp/qwen4exp_media.h"
+#include "runtime/tap_staging.h"
 #include "runtime/tp_engine.h"
 #include "runtime/tp_engine_card.h"
 #include "runtime/tp_plan.h"
@@ -99,7 +100,7 @@ struct TpPfCard {
         own_b(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).own_b, 4096),
         land(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).land, 4096),
         head_rows(c, l0::MemKind::Device, tp_pf_device_sizes(d, cap, false).head_rows),
-        ctl(c, l0::MemKind::Host, size_t(kPair) * kMaxPassRuns * sizeof(Control)),
+        ctl(c, l0::MemKind::Host, size_t(kPair) * kMaxPassParts * sizeof(Control)),
         ids(c, l0::MemKind::Host, size_t(kPair) * cap * 4) {
     std::memset(ctl.ptr(), 0, ctl.size());
     if (const std::vector<l0::CopyEngine> ce = c.copy_engines(); !ce.empty()) {
@@ -128,13 +129,13 @@ struct TpPfCard {
     hid = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, tp_pf_device_sizes(s.desc(), cap, true).hid);
     hslab = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, tp_pf_device_sizes(s.desc(), cap, true).hslab);
     hctl = std::make_unique<l0::Mem>(ctx, l0::MemKind::Host,
-                                     size_t(kPair) * kMaxPassRuns * kHeadPasses * sizeof(Control));
+                                     size_t(kPair) * kMaxPassParts * kHeadPasses * sizeof(Control));
     std::memset(hctl->ptr(), 0, hctl->size());
   }
   static constexpr uint32_t kHeadPasses = 2;   // prefill::tp_mtp_kv_passes at most: chunk rows / (cap / 2)
-  // chunk (pass) h's run j's head Controls (j 0: prefill()'s one chunk)
+  // chunk (pass) h's part j's head Controls (j 0: prefill()'s one chunk)
   Control* head_ctl(uint32_t h, uint32_t p, uint32_t j = 0) {
-    return hctl->as<Control>() + (size_t(h) * kMaxPassRuns + j) * kHeadPasses + p;
+    return hctl->as<Control>() + (size_t(h) * kMaxPassParts + j) * kHeadPasses + p;
   }
   size_t hidden() const { return s.desc().hidden; }
   void* resid(uint32_t h) { return h == 0 ? s.resid.ptr() : resid_b.ptr(); }
@@ -143,7 +144,7 @@ struct TpPfCard {
   uint16_t* land_of(uint32_t h, uint32_t slot) {
     return land.as<uint16_t>() + (size_t(h) * kLandSlots + slot) * s.chunk_cap() * hidden();
   }
-  Control* control(uint32_t h, uint32_t j = 0) { return ctl.as<Control>() + size_t(h) * kMaxPassRuns + j; }
+  Control* control(uint32_t h, uint32_t j = 0) { return ctl.as<Control>() + size_t(h) * kMaxPassParts + j; }
   uint32_t* ids_of(uint32_t h) { return ids.as<uint32_t>() + size_t(h) * s.chunk_cap(); }
   size_t device_bytes() const {
     return s.bytes() + s.lazy_bytes() + s.resident_bytes() + gs::buffer_bytes<l0::Mem, TpPfDeviceSizes>(*this) +
@@ -230,7 +231,7 @@ struct TpPfCard {
   l0::Mem head_rows; // bf16 [kMaxPassRuns][hidden]: prefill_runs' ending runs' normed last rows (the MTP head)
   // Host USM: the host writes the pair's Controls and ids while nothing
   // runs, and the walk's attention reads pos / n_active per chunk.
-  l0::Mem ctl;       // Control [kPair][kMaxPassRuns]: each chunk's runs (prefill(): run 0)
+  l0::Mem ctl;       // Control [kPair][kMaxPassParts]: each chunk's parts (prefill(): part 0)
   l0::Mem ids;       // u32 [kPair][cap]
   // with a vision tower (TpEngine::prepare_prefill), a request's images staged for each chunk of a pair like its ids
   // (written while nothing runs; the positions copied to the card at the chunk's start)
@@ -298,6 +299,16 @@ struct PairPlan {
 };
 }  // namespace
 
+// A prompt pass's lists that still run are released and waited for; false when a card does not come to rest.
+static bool settle_prefill(TpPrefill* p, uint64_t timeout_ns) {
+  if (!p->in_flight) return true;
+  p->release();
+  bool idle = true;
+  for (auto& k : p->c) idle = k->drain(timeout_ns) && idle;
+  if (idle) p->in_flight = false;
+  return idle;
+}
+
 void TpEngine::set_prefill_backend(PrefillBackend backend) {
   if (pf_ && backend != pf_backend_)
     throw std::logic_error("runtime::TpEngine::set_prefill_backend: set the backend before prepare_prefill()");
@@ -325,6 +336,7 @@ void TpEngine::prepare_prefill() {
     throw std::runtime_error("runtime::TpEngine::prefill: a TP card runs the flash attention only");
   const model::ModelDesc& d = *cd(0).model.desc;
   check_prefill_chunk_cap(d, pf_cap_);
+  pf_settle_ = [](TpPrefill* p, uint64_t timeout_ns) { return settle_prefill(p, timeout_ns); };
   pf_ = std::unique_ptr<TpPrefill, void (*)(TpPrefill*)>(
       new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_, slots() > 1 ? seqs_[0].len : 0), &destroy_tp_prefill);
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
@@ -354,8 +366,7 @@ void TpEngine::prepare_prefill() {
       k.df_taps = std::make_unique<l0::Mem>(
           k.ctx, l0::MemKind::Device,
           tp_pf_device_sizes(d, pf_cap_, false, uint32_t(drafter_->card(r).tap_layers().size()),
-                             slots() > 1 ? std::max(drafter_->card(r).window(), kPair * pf_cap_)
-                                         : drafter_->card(r).window()).df_taps);
+                             tp_staging_rows(drafter_->card(r).window(), slots(), pf_cap_)).df_taps);
     // the linears' slabs held in the memory the plan leaves free, layer by layer while they fit (the planned context
     // unchanged): l0-int8 every linear's int8 slabs, l0 the mixer linears' bf16 slabs
     size_t left = pf_resident_budget_[r];
@@ -379,6 +390,39 @@ void TpEngine::prepare_prefill() {
   }
 }
 
+namespace {
+// A walk's own error (a kernel binary missing at its first use, a shape check, a refused append) leaves the units
+// recorded before it in flight. Each of them waits only for rows whose send is recorded too, so they end by
+// themselves: unless dismissed, this waits for both cards, releases the events only if a card does not come to rest,
+// and tells the engine whether both are idle.
+struct WalkGuard {
+  TpPrefill& p;
+  uint64_t timeout_ns;
+  std::function<void(bool idle)> stopped;
+  bool armed = true;
+  bool wait() {   // the first card that runs out of time ends the wait
+    for (auto& k : p.c) {
+      try {
+        if (!k->drain(timeout_ns)) return false;
+      } catch (...) {
+        return false;
+      }
+    }
+    return true;
+  }
+  ~WalkGuard() {
+    if (!armed) return;
+    bool idle = wait();
+    if (!idle) {
+      p.release();
+      idle = wait();
+    }
+    if (idle) p.in_flight = false;
+    stopped(idle);
+  }
+};
+}  // namespace
+
 // staged rows [pos, pos + n) (staging row pos - from on) projected into each card's ring half: at prefill width on
 // both cards at once (TpTapDrafter::project_wide, a chunk cap's rows a pass), else 8 rows a replay of both cards'
 // projection lists.
@@ -390,6 +434,12 @@ void TpEngine::drafter_project_staged(uint32_t from, uint32_t pos, uint32_t n) {
     return drafter_->project_wide(r, k.cx, k.kc, k.s, k.df_taps->as<uint8_t>() + size_t(pos + i - from) * row,
                                   pos + i, std::min(cap, n - i));
   };
+  // an error leaves the ring half written: the call's requests lose their state, once both cards are idle
+  WalkGuard guard{*pf_, ns(opt_.timeout_ms), [this](bool idle) {
+                    lose_call();
+                    if (!idle) broken_ = true;
+                  }};
+  pf_->in_flight = true;
   if (wide(0, 0)) {   // the binary is there for both halves
     wide(1, 0);
     for (uint32_t i = cap; i < n; i += cap) {
@@ -400,8 +450,10 @@ void TpEngine::drafter_project_staged(uint32_t from, uint32_t pos, uint32_t n) {
       if (!pf_->c[r]->drain(ns(opt_.timeout_ms)))
         fail("card " + std::to_string(r) + "'s drafter projection did not finish within " +
              std::to_string(opt_.timeout_ms) + " ms");
+    pf_->in_flight = guard.armed = false;
     return;
   }
+  pf_->in_flight = false;
   for (uint32_t i = 0; i < n; i += 8) {
     const uint32_t g = std::min<uint32_t>(8, n - i);
     std::array<l0::CmdList*, model::kTpSize> lists{};
@@ -412,10 +464,15 @@ void TpEngine::drafter_project_staged(uint32_t from, uint32_t pos, uint32_t n) {
     }
     run_lists(lists, false, "drafter projection");
   }
+  guard.armed = false;
 }
 
+bool TpEngine::prefill_in_flight() const { return pf_ && pf_->in_flight; }
+
 void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
-  if (broken_) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
+  need_state(cur_);
+  draft_end();
+  if (broken_) restart_crossings();   // another request's failed call
   if (ids.empty()) throw std::runtime_error("runtime::TpEngine::prefill: no ids");
   if (chunk == 0) chunk = pf_cap_;
   if (chunk > pf_cap_)
@@ -490,15 +547,16 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     if (!df_sites.back().empty())
       throw std::runtime_error("runtime::TpEngine::prefill: the drafter taps the last layer's output, whose fold the "
                                "prefill runs for the last row only - not built (no published drafter does)");
-    const uint64_t end = uint64_t(base) + ids.size(), w = drafter_->card(0).window();
-    df_from = uint32_t(end > w ? std::max<uint64_t>(base, end - w) : base);
+    df_from = staged_taps(base, uint32_t(ids.size()), 0, 0, drafter_->card(0).window()).from;
+    if (df_from != base)
+      for (uint32_t r = 0; r < model::kTpSize; ++r) drafter_->card(r).reset(cd(r).imm);
     df_projected = df_from;
   }
   const bool hooked = static_cast<bool>(block_hook_);
-  // the grid point only where its tail rounds as a cold run, and (as the last block end) only near a prompt's end
-  const bool grid = prefill::prefill_grid(pf_backend_) && !prefill_part_;
+  // the grid point only where its tail rounds as a cold run
+  const bool grid = prefill::prefill_grid(pf_backend_);
   const std::vector<std::array<uint32_t, 2>> chunks =
-      tp_prefill_chunks(base, ids.size(), chunk, hooked ? kBlock : 0, /*tail=*/prefill_part_ ? 0 : 1, grid);
+      tp_prefill_chunks(base, ids.size(), chunk, hooked ? kBlock : 0, /*tail=*/1, grid);
   for (size_t j = 0; j < chunks.size(); j += kPair) {
     PairPlan pp;
     const uint32_t n_ch = uint32_t(std::min<size_t>(kPair, chunks.size() - j));
@@ -524,9 +582,16 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         }
       }
     p.in_flight = true;
+    // a walk that stops part way: this request's state is lost; the engine fails only if a card does not come to rest
+    WalkGuard walk_guard{p, ns(opt_.timeout_ms), [this](bool idle) {
+                           mark_lost(cur_);
+                           if (!idle) broken_ = true;
+                         }};
     for (uint32_t u = 0; u < U; ++u)
       for (uint32_t h = 0; h < n_ch; ++h)
         for (uint32_t r = 0; r < model::kTpSize; ++r) {
+          if (!walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+            throw std::runtime_error("runtime::TpEngine::prefill: the walk stopped (throw_in_walk)");
           TpPfCard& k = *p.c[r];
           TpPfCard& peer = *p.c[1 - r];
           Card& card = cd(r);
@@ -545,6 +610,8 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
             }
             io.halves = k.halves(r, h, (u - 1) & 1u);
           }
+          if (walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+            throw std::runtime_error("runtime::TpEngine::prefill: the walk stopped (throw_in_walk)");
           prefill::step_tp_unit(k.cx, k.kc, k.s, card.model, max_len_, k.control(h), pp.pos[h], C, u,
                                 card.persist.gdn_state, card.persist.conv_ring, card.persist.kv_k, card.persist.kv_v,
                                 card.persist.kv_lay, io, pf_backend_, k.int8.get(), slots() > 1 ? &pslot[r] : nullptr,
@@ -628,6 +695,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         k.cx.copy(cd(r).buffers.logits.ptr(), k.s.logits.ptr(), size_t(rows) * sizeof(float));
       }
     }
+    walk_guard.armed = false;   // recorded whole: the waits below settle a pair that does not end
     for (uint32_t r = 0; r < model::kTpSize; ++r)
       if (!p.c[r]->drain(ns(opt_.timeout_ms))) {
         p.release();
@@ -664,37 +732,38 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
 
 void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_cap) {
   auto bad = [](const std::string& what) { throw std::runtime_error("runtime::TpEngine::prefill_runs: " + what); };
-  if (broken_) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
-  if (runs.empty() || runs.size() > kMaxPassRuns)
-    bad(std::to_string(runs.size()) + " runs (1 to " + std::to_string(kMaxPassRuns) + ")");
   if (block_hook_) bad("a block hook is set (each run ends at its snapshot point; the caller stores after the call)");
   const uint32_t cap = pf_cap_;
   const size_t K = runs.size();
   std::vector<uint32_t> base(K);
-  uint32_t total = 0;
+  std::vector<CallRun> in;
+  for (const PrefillRunIn& r : runs) {
+    if (r.slot < slots()) select(r.slot);
+    in.push_back({r.slot, sc(0).ctl->pos, r.n, r.snap});
+  }
+  if (const std::string why = call_error(in, call_rules(slots(), cap), max_len()); !why.empty()) bad(why);
   for (size_t k = 0; k < K; ++k) {   // every run checked before any takes pages, so a refused call holds none
     const PrefillRunIn& r = runs[k];
-    if (r.n == 0 || r.ids == nullptr || r.slot >= slots()) bad("a run without ids, or of no slot");
-    for (size_t j = 0; j < k; ++j)
-      if (runs[j].slot == r.slot) bad("slot " + std::to_string(r.slot) + " has two runs");
+    need_state(r.slot);
     for (uint32_t i = 0; i < r.n; ++i)
       if (r.ids[i] >= model::Qwen35::kVocab) bad("id " + std::to_string(r.ids[i]) + " is outside the vocabulary");
     select(r.slot);
     base[k] = sc(0).ctl->pos;
-    if (size_t(base[k]) + r.n > size_t(max_len()))
-      bad("slot " + std::to_string(r.slot) + ": pos " + std::to_string(base[k]) + " + " + std::to_string(r.n) +
-          " ids exceeds its " + std::to_string(max_len()) + " positions");
     if (const uint32_t end = base[k] + r.n; media() && end >= media()->pos.size() &&
                                             !qwen4exp::media_decodable(media(), end, end, cd(0).model.desc->hidden))
       bad("slot " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
-    total += r.n;
+    seq().snapped = seq().snap_view = false;
   }
-  if (total > kPair * cap) bad(std::to_string(total) + " rows exceed two passes of " + std::to_string(cap));
   for (size_t k = 0; k < K; ++k) {   // each run's pages before the call writes
     select(runs[k].slot);
     need_pages(cur_, kv_write_from(cur_), base[k] + runs[k].n, "prefill");
   }
   prepare_prefill();
+  draft_end();
+  if (broken_) restart_crossings();   // another request's failed call
+  std::vector<uint32_t> of;
+  for (const PrefillRunIn& r : runs) of.push_back(r.slot);
+  const CallOf call(call_slots_, std::move(of));   // the runs not yet at their end
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     if (!settle(r)) fail("card " + std::to_string(r) + "'s last decode step is still running");
   TpPrefill& p = *pf_;
@@ -703,34 +772,22 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
 
   // The passes: one run cut into prefill()'s pair; several fill pass A in order (the run that does not fit splits
   // on the 64-grid, its rest at the head of the runs it leaves for pass B), then pass B.
-  struct Part {
-    uint32_t k, pos, rows, row0;
-  };
+  using Part = CallPart;
   std::array<std::vector<Part>, kPair> parts;
   if (K == 1) {
     const std::vector<std::array<uint32_t, 2>> ch = tp_prefill_chunks(base[0], runs[0].n, cap);
     for (uint32_t h = 0; h < ch.size(); ++h) parts[h].push_back({0, ch[h][0], ch[h][1], 0});
-  } else {
-    uint32_t fill[kPair] = {0, 0};
-    const uint32_t cap_a = pass_cap != 0 ? std::min(cap, pass_cap) : cap;
-    for (uint32_t k = 0; k < K; ++k) {
-      uint32_t pos = base[k], left = runs[k].n;
-      uint32_t a = std::min(left, cap_a - fill[0]);
-      if (a < left) a = a / 64 * 64;
-      if (a != 0) {
-        parts[0].push_back({k, pos, a, fill[0]});
-        fill[0] += a;
-        pos += a;
-        left -= a;
-      }
-      if (left != 0) {
-        if (fill[1] + left > cap) bad("the runs do not fit two passes of " + std::to_string(cap) + " rows");
-        parts[1].push_back({k, pos, left, fill[1]});
-        fill[1] += left;
-      }
-    }
+  } else if (!two_passes(in, cap, pass_cap, parts)) {
+    bad("the runs do not fit two passes of " + std::to_string(cap) + " rows");
   }
   const uint32_t n_ch = parts[1].empty() ? 1 : 2;
+  for (std::vector<Part>& ps : parts)   // a run's rows up to its snapshot point and those behind it
+    for (size_t i = 0; i < ps.size(); ++i)
+      if (const Part t = ps[i]; runs[t.k].snap > t.pos && runs[t.k].snap < t.pos + t.rows) {
+        const uint32_t to = runs[t.k].snap - t.pos;
+        ps[i].rows = to;
+        ps.insert(ps.begin() + ptrdiff_t(++i), Part{t.k, t.pos + to, t.rows - to, t.row0 + to});
+      }
   auto rows_of = [&](uint32_t h) { return parts[h].back().row0 + parts[h].back().rows; };
   // where each run's last part is: its pass and rows
   std::vector<std::pair<uint32_t, uint32_t>> last_at(K);   // (pass, part index)
@@ -762,19 +819,37 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
       seq().verify_k = kNoVerify;
     }
   }
-  // the drafter: each run's rows inside its window of its end, staged run after run
+  // a run's snapshot point: behind the part that ends there each GDN layer's state and ring into the slot's image
+  std::vector<uint8_t*> image(K, nullptr);
+  std::vector<std::array<std::function<void(uint32_t)>, model::kTpSize>> state_at(K);
+  for (uint32_t k = 0; k < K; ++k) {
+    if (runs[k].snap == 0) continue;
+    select(runs[k].slot);
+    image[k] = snap_image();
+    for (uint32_t r = 0; r < model::kTpSize; ++r)
+      state_at[k][r] = [this, &cx = p.c[r]->cx, r, to = image[k], state = sc(r).state0, ring = sc(r).ring](uint32_t gdn) {
+        for (const HostRows& x : layer_rows(r, gdn, state, ring)) {
+          if (x.rows == 1) cx.copy(to + x.at, x.dev, x.width);
+          else cx.copy_2d(to + x.at, x.host_pitch, x.dev, x.dev_pitch, x.width, x.rows);
+        }
+      };
+  }
+  // the drafter: each run's rows inside its window of its end (of its snapshot point, and on), staged run after run
   std::vector<std::vector<uint32_t>> df_sites;
   std::vector<uint32_t> df_from(K, 0), stage0(K, 0);
   if (drafter_) {
     df_sites = tap_sites(d, drafter_->card(0).tap_layers());
     if (!df_sites.back().empty()) bad("the drafter taps the last layer's output - not built");
-    const uint64_t w = drafter_->card(0).window();
     uint32_t at = 0;
     for (uint32_t k = 0; k < K; ++k) {
-      const uint64_t end = uint64_t(base[k]) + runs[k].n;
-      df_from[k] = uint32_t(end > w ? std::max<uint64_t>(base[k], end - w) : base[k]);
+      const StagedTaps t = staged_taps(base[k], runs[k].n, runs[k].snap, runs[k].reach, drafter_->card(0).window());
+      df_from[k] = t.from;
+      if (t.from != base[k]) {
+        select(runs[k].slot);
+        for (uint32_t r = 0; r < model::kTpSize; ++r) drafter_->card(r).reset(cd(r).imm);
+      }
       stage0[k] = at;
-      at += uint32_t(end - df_from[k]);
+      at += t.rows;
     }
   }
 
@@ -797,7 +872,8 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
         if (k.media[h])
           pmedia[r][h][j] = k.media[h]->stage(seqs_[runs[t.k].slot].media.get(), t.pos, t.rows, t.row0);
         pass[r][h].push_back(prefill::PassRun{t.row0, t.rows, t.pos, c, slots() > 1 ? &pslot[t.k][r] : nullptr,
-                                              nullptr, k.media[h] ? &pmedia[r][h][j] : nullptr});
+                                              nullptr, k.media[h] ? &pmedia[r][h][j] : nullptr,
+                                              t.pos + t.rows == runs[t.k].snap ? &state_at[t.k][r] : nullptr});
       }
       if (k.media[h]) k.media[h]->upload(k.cx);
     }
@@ -807,9 +883,17 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
   for (uint32_t k = 0; k < K; ++k)
     if (runs[k].last) ends[last_at[k].first] = true;
   p.in_flight = true;
+  // a walk that stops part way: its runs' requests lose their state; the engine fails only if a card does not come to
+  // rest
+  WalkGuard walk_guard{p, ns(opt_.timeout_ms), [&](bool idle) {
+                         for (const PrefillRunIn& r : runs) mark_lost(r.slot);
+                         if (!idle) broken_ = true;
+                       }};
   for (uint32_t u = 0; u < U; ++u)
     for (uint32_t h = 0; h < n_ch; ++h)
       for (uint32_t r = 0; r < model::kTpSize; ++r) {
+        if (!walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+          throw std::runtime_error("runtime::TpEngine::prefill_runs: the walk stopped (throw_in_walk)");
         TpPfCard& k = *p.c[r];
         TpPfCard& peer = *p.c[1 - r];
         Card& card = cd(r);
@@ -827,6 +911,8 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
           }
           io.halves = k.halves(r, h, (u - 1) & 1u);
         }
+        if (walk_throw_in_part_ && walk_throw_ > 0 && --walk_throw_ == 0)
+          throw std::runtime_error("runtime::TpEngine::prefill_runs: the walk stopped (throw_in_walk)");
         prefill::step_tp_unit(k.cx, k.kc, k.s, card.model, max_len_, pass[r][h], u, card.persist.gdn_state,
                               card.persist.conv_ring, card.persist.kv_k, card.persist.kv_v, card.persist.kv_lay, io,
                               pf_backend_, k.int8.get());
@@ -868,7 +954,10 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
         for (uint32_t j = 0; j < parts[h].size(); ++j) {
           const Part& t = parts[h][j];
           const size_t at = size_t(t.row0) * d.hidden;
-          k.cx.copy(hid_of(j), seqs_[runs[t.k].slot].card[r].hh, hrow);   // h_{pos-1} into the part's row 0
+          // h_{pos-1} into the part's row 0: the slot's, or the last row of the part before it in the pass
+          k.cx.copy(hid_of(j), j != 0 && parts[h][j - 1].k == t.k
+                                   ? static_cast<const void*>(hid_of(j - 1) + size_t(parts[h][j - 1].rows) * d.hidden)
+                                   : seqs_[runs[t.k].slot].card[r].hh, hrow);
           prefill::step_tp_final(k.cx, k.kc, k.s, card.model, k.halves(r, h, (U - 1) & 1u).from(t.row0, d.hidden),
                                  static_cast<uint8_t*>(k.resid(h)) + at * 2, hid_of(j), t.rows);
         }
@@ -892,11 +981,14 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
                                   t.pos, t.rows, hid_of(j), m.kv_lay.layer(m.kv_k.ptr(), m.kv_v.ptr(), 0),
                                   slot.bind.pages);
           k.cx.copy(slot.hh, hid_of(j) + size_t(t.rows) * d.hidden, hrow);   // h_{end-1}: the next chunk's row 0
+          if (r == 0 && t.pos + t.rows == runs[t.k].snap)
+            k.cx.copy(image[t.k] + state_bytes() - hrow, hid_of(j) + size_t(t.rows) * d.hidden, hrow);
           if (runs[t.k].last && last_at[t.k] == std::pair<uint32_t, uint32_t>{h, j})
             k.cx.copy(k.head_rows.as<uint8_t>() + t.k * hrow, hid_of(j) + size_t(t.rows) * d.hidden, hrow);
         }
       }
   }
+  walk_guard.armed = false;   // recorded whole: the waits below settle a pass that does not end
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     if (!p.c[r]->drain(ns(opt_.timeout_ms))) {
       p.release();
@@ -910,8 +1002,17 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
   for (uint32_t k = 0; k < K; ++k) {
     select(runs[k].slot);
     const uint32_t end = base[k] + runs[k].n;
-    if (drafter_ && end > df_from[k])   // the run's staged rows into both ring halves
-      drafter_project_staged(df_from[k] - stage0[k], df_from[k], end - df_from[k]);
+    uint32_t at = df_from[k];
+    if (drafter_ && image[k]) {   // up to the snapshot point, the ring into its image, then the rest
+      if (runs[k].snap > at) drafter_project_staged(df_from[k] - stage0[k], at, runs[k].snap - at);
+      at = std::max(at, runs[k].snap);
+      const std::array<l0::CmdList*, model::kTpSize> lists{&snap_copy(0), &snap_copy(1)};
+      drafter_->save_ring(lists, image[k] + state_bytes() - drafter_->ring_bytes());
+      for (l0::CmdList* l : lists) l->host_synchronize();
+    }
+    if (drafter_ && end > at)   // the run's staged rows into both ring halves
+      drafter_project_staged(df_from[k] - stage0[k], at, end - at);
+    seq().snapped = image[k] != nullptr;
     const auto [h, j] = last_at[k];
     if (runs[k].last) {
       pass_heads_[runs[k].slot] = PassHead{true, end, h, parts[h][j].row0 + parts[h][j].rows - 1, k};
@@ -922,10 +1023,12 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs, uint32_t pass_ca
       }
       pass_heads_[runs[k].slot] = PassHead{};
     }
+    call_slots_.erase(call_slots_.begin());   // this run is at its end
   }
 }
 
 void TpEngine::prefill_head(uint32_t slot) {
+  need_state(slot);
   PassHead h = pass_heads_.at(slot);
   if (!h.on)
     throw std::logic_error("runtime::TpEngine::prefill_head: slot " + std::to_string(slot) +
@@ -943,6 +1046,11 @@ void TpEngine::prefill_head(uint32_t slot) {
     sc(r).ctl->pos = h.end - 1;
     sc(r).ctl->n_active = 1;
   }
+  WalkGuard guard{p, ns(opt_.timeout_ms), [this](bool idle) {   // an error on the way: this request's state is lost
+                    lose_call();
+                    if (!idle) broken_ = true;
+                  }};
+  p.in_flight = true;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     TpPfCard& k = *p.c[r];
     const uint32_t first = r * rows;
@@ -955,6 +1063,7 @@ void TpEngine::prefill_head(uint32_t slot) {
   }
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     if (!p.c[r]->drain(ns(opt_.timeout_ms))) fail("card " + std::to_string(r) + "'s prompt head did not finish");
+  p.in_flight = guard.armed = false;
   merge(*sc(0).ctl, *sc(1).ctl, sc(0).ctl->n_active);
 }
 
