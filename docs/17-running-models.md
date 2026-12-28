@@ -391,8 +391,8 @@ buckets, so a Prometheus that scrapes vLLM scrapes this server unchanged, and vL
 with the Prometheus config `prometheus.yaml` in the same folder (point its target at this server's port). The startup
 log says where the route is. Every series carries `model_name` (the name `/v1/models` lists, which the dashboard's
 model picker reads) and `engine="0"`; with `--api-keys`, every series but the gauges and `b70:info` also carries
-`key`, the name of the request's key ([Per-user API keys](#per-user-api-keys)). Without the flag there is no route and
-nothing is recorded.
+`key`, the name of the request's key ([Per-user API keys](#per-user-api-keys)). Without the flag there is no route,
+but the counters still run and feed `/v1/telemetry`
 
 - Gauges: `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:kv_cache_usage_perc` - with several
   requests (`--max-num-seqs` above 1, `--parallel replica`) the share of the KV page pools the running requests hold
