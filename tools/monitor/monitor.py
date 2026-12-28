@@ -55,15 +55,6 @@ def fetch(url, api_key=None):
         raise FetchError(str(exc))
 
 
-def rates(prev, curr, dt):
-    """Return the output and prompt tokens/s between two totals dicts, or None."""
-    if prev is None or dt <= 0:
-        return None
-    out = curr.get("generation_tokens", 0) - prev.get("generation_tokens", 0)
-    prompt = curr.get("prompt_tokens", 0) - prev.get("prompt_tokens", 0)
-    return {"output": out / dt, "prompt": prompt / dt}
-
-
 def slot_rates(prev_rows, curr_rows, dt):
     """Return {slot: tokens/s} for the slots in curr_rows. A slot whose seq changed
     between samples (a new generation started on it) gets None: its tokens are a
@@ -91,6 +82,29 @@ def server_output_rate(prev_rows, curr_rows, dt):
         return 0.0
     return sum(rate for rate in slot_rates(prev_rows or [], curr_rows or [], dt).values()
                if rate is not None)
+
+
+def server_prompt_rate(prev_rows, curr_rows, dt):
+    """The whole server's prompt tokens/s, summed from the slots prefilling in both
+    samples: their context position delta is the prompt tokens they processed. A slot
+    that began or ended prefilling mid-window, or whose seq changed, is left out - its
+    delta would mix prefill and decode tokens, or span two requests."""
+    if dt <= 0:
+        return 0.0
+    prev = {row["slot"]: row for row in prev_rows or []}
+    total = 0.0
+    for row in curr_rows or []:
+        before = prev.get(row["slot"])
+        if (
+            before is None
+            or before["seq"] != row["seq"]
+            or before.get("state") != "prefilling"
+            or row.get("state") != "prefilling"
+            or (row.get("pos") or 0) < (before.get("pos") or 0)
+        ):
+            continue
+        total += ((row.get("pos") or 0) - (before.get("pos") or 0)) / dt
+    return total
 
 
 def state_of(snapshot):
@@ -277,9 +291,9 @@ def render(samples, color=False, url=None, width=80, height=24, error=None, froz
     inner = max(4, pw - 4)
 
     # The panel grid: each panel's value, a sub line, and a meter (sparkline or bar).
-    # The output rate is summed from the slots' live token counts; the prompt rate comes
-    # from the lifetime totals. The sparkline shows the last `inner` rates, so only that
-    # window of samples is turned into rates.
+    # The output rate is summed from the slots' live token counts; the prompt rate from the
+    # prefilling slots' live context positions. The sparkline shows the last `inner` rates,
+    # so only that window of samples is turned into rates.
     window = samples[-(inner + 1):]
     series = [
         server_output_rate(window[i][1].get("slot_rows"), window[i + 1][1].get("slot_rows"),
@@ -289,9 +303,8 @@ def render(samples, color=False, url=None, width=80, height=24, error=None, froz
     current = None
     if len(samples) > 1:
         dt = samples[-1][0] - samples[-2][0]
-        delta = rates(samples[-2][1].get("totals") or {}, totals, dt)
         current = {"output": server_output_rate(samples[-2][1].get("slot_rows"), rows, dt),
-                   "prompt": delta["prompt"] if delta else 0.0}
+                   "prompt": server_prompt_rate(samples[-2][1].get("slot_rows"), rows, dt)}
     panels = [
         ("Speed", [(fmt(current["output"], " t/s") if current else "--", "green"),
                    ("prompt %s t/s" % (fmt(current["prompt"]) if current else "--"), "cyan"),

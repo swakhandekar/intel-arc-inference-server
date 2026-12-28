@@ -51,20 +51,6 @@ def snapshot(model="Qwen3.8-27B", version="1.14.1", mode="tp", slots=2, running=
     }
 
 
-class RatesTest(unittest.TestCase):
-    def test_output_and_prompt_rates(self):
-        prev = totals(prompt=100, gen=50)
-        curr = totals(prompt=200, gen=150)
-        r = monitor.rates(prev, curr, 2.0)
-        self.assertEqual(r["output"], 50.0)
-        self.assertEqual(r["prompt"], 50.0)
-
-    def test_missing_prev_or_bad_dt(self):
-        self.assertIsNone(monitor.rates(None, totals(), 1.0))
-        self.assertIsNone(monitor.rates(totals(), totals(), 0.0))
-        self.assertIsNone(monitor.rates(totals(), totals(), -1.0))
-
-
 class SlotRatesTest(unittest.TestCase):
     def test_plain_delta(self):
         prev = [slot_row(0, tokens=10, seq=3)]
@@ -85,6 +71,33 @@ class SlotRatesTest(unittest.TestCase):
         prev = [slot_row(0, tokens=30, seq=3)]
         curr = [slot_row(0, tokens=10, seq=3)]
         self.assertEqual(monitor.slot_rates(prev, curr, 1.0), {0: None})
+
+
+class PromptRateTest(unittest.TestCase):
+    def test_prefilling_slots_sum(self):
+        # Both slots prefill through the window: their position deltas are the prompt tokens/s.
+        prev = [slot_row(0, state="prefilling", pos=100, seq=1),
+                slot_row(1, state="prefilling", pos=0, seq=2)]
+        curr = [slot_row(0, state="prefilling", pos=600, seq=1),
+                slot_row(1, state="prefilling", pos=300, seq=2)]
+        self.assertEqual(monitor.server_prompt_rate(prev, curr, 2.0), 400.0)
+
+    def test_mixed_windows_are_left_out(self):
+        # A slot that ended prefilling mid-window, one that took a new request, and one whose
+        # position went back: none of their deltas are this window's prompt tokens.
+        prev = [slot_row(0, state="prefilling", pos=100, seq=1),
+                slot_row(1, state="prefilling", pos=0, seq=2),
+                slot_row(2, state="prefilling", pos=50, seq=3),
+                slot_row(3, state="prefilling", pos=50, seq=4)]
+        curr = [slot_row(0, state="decoding", pos=600, seq=1),
+                slot_row(1, state="prefilling", pos=300, seq=9),
+                slot_row(2, state="prefilling", pos=20, seq=3),
+                slot_row(3, state="prefilling", pos=350, seq=4)]
+        self.assertEqual(monitor.server_prompt_rate(prev, curr, 1.0), 300.0)
+
+    def test_bad_dt(self):
+        self.assertEqual(monitor.server_prompt_rate([], [], 0.0), 0.0)
+        self.assertEqual(monitor.server_prompt_rate([], [], -1.0), 0.0)
 
 
 class SparklineTest(unittest.TestCase):
@@ -185,6 +198,14 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(any("│ 20.0 t/s" in line for line in lines))
         # The slot table carries its own header.
         self.assertTrue(any("state" in line and "context" in line and "tokens" in line for line in lines))
+
+    def test_prompt_rate_is_live(self):
+        # The slot prefilling through the window: the prompt rate reads off its position,
+        # not the lifetime totals, which only move when a request finishes.
+        prev = snapshot(slot_rows=[slot_row(0, state="prefilling", pos=100, max_pos=2000, seq=1)])
+        curr = snapshot(slot_rows=[slot_row(0, state="prefilling", pos=600, max_pos=2000, seq=1)])
+        lines = monitor.render([(0.0, prev), (1.0, curr)])
+        self.assertTrue(any("prompt 500 t/s" in line for line in lines))
 
     def test_recent_and_totals(self):
         recent = [{

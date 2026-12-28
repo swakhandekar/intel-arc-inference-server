@@ -454,10 +454,10 @@ drafts and acceptances. With `--api-keys` the route needs the key, like the othe
 python tools/monitor/monitor.py --url http://127.0.0.1:8000
 ```
 
-The header says what is watched and its state; a panel grid then shows the output rate with its history, the KV
-pool, the slots, the prefix cache, the speculative acceptances and the context fill, each with a bar; below them
-come the live slots and the recent requests, then the lifetime totals. A fetch that fails leaves the last frame up
-under a red `error:` line.
+The header says what is watched and its state; a panel grid then shows the output and prefill rates with the output's
+history, the KV pool, the slots, the prefix cache, the speculative acceptances and the context fill, each with a bar;
+below them come the live slots and the recent requests, then the lifetime totals. A fetch that fails leaves the last
+frame up under a red `error:` line.
 
 - `--url URL` the server's base address, default `http://127.0.0.1:8000`
 - `--api-key KEY` the bearer token when the server requires one; `B70_API_KEY` is the default
@@ -467,7 +467,8 @@ under a red `error:` line.
 - `--no-color` never colour the output; the colour is on when the screen is a terminal
 - `q` quits the screen, `r` refreshes it now, `Space` freezes it
 
-The screen's rates are the deltas between two samples over the time between them. A slot whose generation restarted
+The screen's rates are the deltas between two samples over the time between them: the output rate from the slots'
+token counts, the prefill rate from the prefilling slots' context positions. A slot whose generation restarted
 shows `--` until its next full window of tokens, and a measurement that has not happened prints `--`.
 
 ### Switching settings without a reload
