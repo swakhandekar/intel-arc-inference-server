@@ -255,7 +255,7 @@ class Job {
   // Tick thread only.
   State state = State::Waiting;
   int slot = -1;
-  uint64_t seq = 0;        // the grant generation (Scheduler::grant); carried to the server's Finish
+  uint64_t seq = 0;        // the grant generation (Scheduler::grant); carried to the server's Outcome
   uint32_t max_tokens = 0;
   uint32_t prefilled = 0;    // prompt ids the slot holds
   uint32_t steps = 0;        // decode steps taken (the EOS that ends it included)
