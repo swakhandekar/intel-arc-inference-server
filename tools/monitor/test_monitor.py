@@ -168,6 +168,18 @@ class RenderTest(unittest.TestCase):
         self.assertIn("16", rows[0])  # the newest first
         self.assertLessEqual(len(lines), 24)
 
+    def test_frame_fits_the_widths(self):
+        recent = [{"seq": n, "slot": 0, "reason": "stop", "prompt_tokens": n, "completion_tokens": n,
+                   "cached_tokens": 0, "first_s": 0.0, "decode_s": 1.0, "gen_tps": 1.0,
+                   "spec_drafted": 0, "spec_accepted": 0} for n in range(1, 17)]
+        # Two columns: the grid is three rows of five lines, so the recent rows shrink to fit.
+        lines = monitor.render([(0.0, snapshot(recent=recent))], width=60, height=24)
+        self.assertLessEqual(len(lines), 24)
+        # One column: the grid alone is thirty lines, more than the terminal holds; the frame
+        # is the fixed content (35 lines) with no recent rows at all.
+        lines = monitor.render([(0.0, snapshot(recent=recent))], width=40, height=24)
+        self.assertLessEqual(len(lines), 35)
+
     def test_idle_state_and_kv(self):
         lines = monitor.render([(0.0, snapshot(kv_usage=0.25))])
         self.assertTrue(any("[idle]" in line for line in lines))
