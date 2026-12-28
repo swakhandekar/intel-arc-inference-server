@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -26,6 +28,7 @@
 #include "common/bf16.h"
 #include "common/fq4.h"
 #include "kernels/kernels.h"
+#include "kernels/shape_suffix.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -297,6 +300,65 @@ struct Dev {
     return kept.back().ptr();
   }
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// a global layer's cache in the pool's pages (kernels::kv_paged's builds)
+
+constexpr uint32_t kPage = kernels::kKvPage;
+
+// The page table of a few slots, `per` entries each, and the pool behind it. The held pages lie in shuffled order, so two
+// slots' pages interleave; an entry that holds no page names a page of the pool nobody holds.
+struct PageMap {
+  struct Held {
+    uint32_t slot, index, page;
+  };
+  std::vector<uint32_t> table;
+  std::vector<Held> held;
+  uint32_t first = 0, per = 0, pages = 0;   // the lists' slot 0 is the table's slot `first`
+  size_t row(uint32_t slot, uint32_t pos) const {
+    return size_t(table[size_t(first + slot) * per + pos / kPage]) * kPage + pos % kPage;
+  }
+  // a tensor of the flat cache - `slot_rows` rows of `row_bytes` a slot - in the pool; all ones where no key was
+  void* copy(Dev& dev, const void* flat, size_t row_bytes, size_t slot_rows) const {
+    const size_t bytes = size_t(pages) * kPage * row_bytes;
+    void* p = dev.alloc(bytes);
+    dev.imm.fill(p, 0xFFFFFFFFu, bytes);
+    for (const Held& h : held) {
+      const size_t at = size_t(h.index) * kPage, n = std::min<size_t>(kPage, slot_rows - at);
+      dev.imm.copy(static_cast<char*>(p) + size_t(h.page) * kPage * row_bytes,
+                   static_cast<const char*>(flat) + (size_t(h.slot) * slot_rows + at) * row_bytes, n * row_bytes);
+    }
+    return p;
+  }
+};
+// `last`: each slot's last position, whose page is the last it holds.
+inline PageMap page_map(std::mt19937& rng, const std::map<uint32_t, uint32_t>& last, uint32_t first, uint32_t per) {
+  PageMap m;
+  m.first = first;
+  m.per = per;
+  for (const auto& [slot, pos] : last)
+    for (uint32_t i = 0; i <= pos / kPage; ++i) m.held.push_back({slot, i, 0});
+  m.pages = uint32_t(m.held.size()) + 1;
+  std::vector<uint32_t> order(m.pages);
+  std::iota(order.begin(), order.end(), 0u);
+  std::shuffle(order.begin(), order.end(), rng);
+  if (order[0] == 0) std::swap(order[0], order.back());   // the first page is never where the flat cache has it
+  m.table.assign(size_t(first + last.rbegin()->first + 1) * per, order.back());
+  for (size_t i = 0; i < m.held.size(); ++i) {
+    m.held[i].page = order[i];
+    m.table[size_t(first + m.held[i].slot) * per + m.held[i].index] = order[i];
+  }
+  return m;
+}
+// The builds of a global layer's kernel, each held to the model and to the first one's bytes: flat and on the pool, at
+// the register count it ships with and at the other one, `regs`.
+struct Build {
+  std::string sfx;
+  bool paged;
+};
+inline std::vector<Build> global_builds(const std::string& regs) {
+  return {{"", false}, {regs, false}, {kernels::kv_paged(""), true}, {kernels::kv_paged("") + regs, true}};
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // comparing

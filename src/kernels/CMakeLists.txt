@@ -1759,11 +1759,11 @@ add_ocloc_kernel(muse_argmax_stage1_M1 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINE
 add_ocloc_kernel(muse_argmax_stage2 SOURCE ${ARGMAX_CL} DEFINES ${CTRL_DEFINES} VOCAB=202048 VOCAB_USED=202048)
 add_ocloc_kernel(muse_argmax_stage2_W16 SOURCE ${ARGMAX_CL}
                  DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=32 CTRL_OUT=48 VOCAB=202048 VOCAB_USED=202048)
-add_ocloc_kernel(muse_attn_M1_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                 DEFINES ${CTRL_DEFINES} M=1 TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+add_ocloc_kernel(muse_attn_M1_T128_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                 DEFINES ${CTRL_DEFINES} M=1 TGT=128 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # Multi-row verify kernels for Muse Glimmer 1.5 (M = 2, 4, 8, 16): same split-K S and per-row arithmetic as M = 1, a
-# global layer's keys in the one-row step's 256 blocks, so every verify row is bitwise the plain one-row step
+# global layer's keys in the one-row step's 128 blocks, so every verify row is bitwise the plain one-row step
 # (verified by muse_verify_rows_bitwise_test).
 set(B70_MUSE_VERIFY_SHAPES 6656:8704:2 4096:6656:4 6656:39936:1 19968:6656:4 6656:202048:4)
 set(_muse_verify_kernels)
@@ -1791,11 +1791,11 @@ foreach(_m 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=32 KV_HEADS=2 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  add_ocloc_kernel(muse_attn_M${_m}_T256_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=256 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
+  add_ocloc_kernel(muse_attn_M${_m}_T128_Q32KV2_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=128 Q_HEADS=32 KV_HEADS=2 WINDOW=0 RING=0
                    OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND _muse_verify_kernels kernel_muse_prep_M${_m}_W2048_R8192 kernel_muse_prep_M${_m}_W0
-       kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T256_Q32KV2_F)
+       kernel_muse_attn_M${_m}_T34_Q32KV2_W2048_R8192 kernel_muse_attn_M${_m}_T128_Q32KV2_F)
 endforeach()
 set(B70_MUSE_VERIFY_KERNELS ${_muse_verify_kernels} CACHE INTERNAL "Muse Glimmer 1.5 M=2/4/8/16 verify device binaries")
 # Muse Glimmer 1.5 small-M XMX DPAS linear kernels and DFlash 2 drafter binaries (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant,
@@ -1843,12 +1843,12 @@ foreach(_m 1 2 4 8 16)
   add_ocloc_kernel(muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
                    DEFINES ${CTRL_DEFINES} M=${_m} TGT=34 Q_HEADS=16 KV_HEADS=1 WINDOW=2048 RING=8192
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  # A global layer's keys in 512 blocks at every row count: a row's block cut is the one-row step's.
-  add_ocloc_kernel(muse_attn_M${_m}_T512_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
-                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=512 Q_HEADS=16 KV_HEADS=1 WINDOW=0 RING=0
+  # A global layer's keys in 128 blocks at every row count: a row's block cut is the one-row step's.
+  add_ocloc_kernel(muse_attn_M${_m}_T128_Q16KV1_F SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_attn.cl
+                   DEFINES ${CTRL_DEFINES} M=${_m} TGT=128 Q_HEADS=16 KV_HEADS=1 WINDOW=0 RING=0
                    OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND _muse_tp_kernels kernel_muse_prep_M${_m}_W2048_R8192_TP kernel_muse_prep_M${_m}_W0_TP
-       kernel_muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 kernel_muse_attn_M${_m}_T512_Q16KV1_F)
+       kernel_muse_attn_M${_m}_T34_Q16KV1_W2048_R8192 kernel_muse_attn_M${_m}_T128_Q16KV1_F)
 endforeach()
 add_ocloc_kernel(muse_prep_M4096_W2048_R8192_TP SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/muse/muse_prep.cl
                  DEFINES ${CTRL_DEFINES} M=4096 PART_BF16=1 HIDDEN=6656 INTER=9984 Q_HEADS=16 KV_HEADS=1 VOCAB=101024
@@ -6894,6 +6894,17 @@ function(add_paged_twin NAME PROP)
   add_ocloc_kernel(${_n} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} KV_PAGED=${KV_PAGE} OPTIONS ${P_OPTIONS}
                    INTERNAL_OPTIONS ${P_INTERNAL_OPTIONS})
 endfunction()
+# Muse Glimmer 1.5's global layers on the pool, one card's widths and a card of two's: the kernels that read or write
+# the cache by position (muse/muse_prep.cl's muse_attn_prep and muse_kv_widen, muse/muse_attn.cl).
+foreach(_m 1 2 4 8 16)
+  foreach(_n muse_prep_M${_m}_W0 muse_prep_M${_m}_W0_TP muse_attn_M${_m}_T128_Q32KV2_F muse_attn_M${_m}_T128_Q16KV1_F)
+    add_paged_twin(${_n} B70_MUSE_POOL_TARGETS)
+  endforeach()
+endforeach()
+add_paged_twin(muse_prep_M4096_W0 B70_MUSE_POOL_TARGETS)
+add_paged_twin(muse_prep_M4096_W0_TP B70_MUSE_POOL_TARGETS)
+get_property(_muse_pool_kernels GLOBAL PROPERTY B70_MUSE_POOL_TARGETS)
+set(B70_MUSE_POOL_KERNELS ${_muse_pool_kernels} CACHE INTERNAL "Muse Glimmer 1.5 KV page pool device binaries")
 # The list over several requests' verifies at a list's rows: NAME's paged twin over every run in one launch, its
 # command line + RUNS=<N> (N 4, 8 for a tp card's 32-row list, 16 for its 64-row one; the segment table: attn.cl /
 # kv8.cl's attn_prep, q4_qsa.cl's and q4_qsa_attn.cl's RUNS, src/kernels/runs_table.h), as NAME_RUNS<N>_PG<page>. With

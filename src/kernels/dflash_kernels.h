@@ -305,6 +305,22 @@ inline std::vector<std::string> tp_seqs_variants(unsigned rank, unsigned M = kSe
           gemm_sm_variant(M - 1, *small_m_tuning(kQwen38Tp.H, kTpVocabHalf, 1, 3)), tp_sum_variant(4, rank, M)};
 }
 
+// A TP card's half's DPAS part over eight requests' rings at kSeqsRows rows (the pass over both session groups): the
+// four-ring build's name and an 8. A drafter takes that pass where the build holds this file (kernels::path) and a pass
+// a group where not.
+inline std::string tp_attn_seqs8_variant() {
+  Shape w = kQwen38Tp;
+  w.M = kSeqsRows;
+  return attn_seqs_part_variant(w) + "8";
+}
+// The same over sixteen requests' rings (df_attn_seqs16.cl at the half's heads): the pass over more than eight
+// requests, taken where the build holds this file.
+inline std::string tp_attn_seqs16_variant() {
+  Shape w = kQwen38Tp;
+  w.M = kSeqsRows;
+  return attn_seqs_part_variant(w) + "16";
+}
+
 // ==== Kolibri DSpark: the DSpark drafter (intuit/Kolibri-1-dspark beside Kolibri-1) ====
 // kDSpark: hidden 2560, 20 / 4 heads x 128, FF 6144, the 2048 window (|q - k| <= 2047) over a 2048-slot ring, the 8-row
 // block, the Markov rank 256, Kolibri's 128000-row head of which 127998 are tokens (the drafts never name 127998 - the mask

@@ -199,8 +199,8 @@ struct Q4TpPrefill {
   // u32 [routed rows][64]. A chunk whose MoE block runs whole uses them as a mailbox, empty from its first unit on: each
   // card's kernel puts into the peer's and takes (and zeroes) its own, at the link's rate. With other chunks enough in
   // flight the copy engine carries them beside the other chunks' parts (prefill_pair_tp; events 12 + card ready,
-  // 14 + card sent at the MoE's unit). `state` the card's first-failure record, `spin_limit` a wait's flag loads (the
-  // decode crossings' own)
+  // 14 + card sent at the MoE's unit). `state` the card's first-failure record, `spin_limit` a
+  // wait's rounds of loads (0: its form's, tp::spin_rounds)
   uint32_t* rot_box = nullptr;
   uint32_t* peer_rot_box = nullptr;
   uint32_t* state = nullptr;
@@ -287,7 +287,9 @@ std::unique_ptr<Q4PfRingState> make_pf_ring(l0::Context& ctx, const loader::Q4De
 // the highest-ranked of the lent experts), and the next fill copies only the others. The fill runs in batches of
 // kLendBatchBytes, two on the list at a time (lend() appends the next as each lands), so a prompt that arrives during a
 // fill waits for two batches, not the whole copy (~1 GB, ~0.1 s on the link), and the link never idles between
-// decode steps while a fill runs. The same bytes either way: bitwise.
+// decode steps while a fill runs. Its first two go on the list at the first decode step, not at the prefill's end: the
+// copies of the prompt's snapshot, which that step waits for, are on the same copy engine and would run behind them.
+// The same bytes either way: bitwise.
 // Under tp a scratch wider than kPfC rows also lends its tails (the bytes past what a kPfC-row walk writes, `tail`
 // regions) and, wider than kPfCWide, its far tails (past what a kPfCWide-row walk writes, `far`), placed first: a
 // prompt short enough for kPfC-row chunks (Q4TpPrefill::rows) leaves both, a kPfCWide-row walk the far tails, only the
@@ -311,7 +313,7 @@ struct Q4LendState {
   ~Q4LendState();   // a segment's copy still in flight is waited for (it writes the arena)
   Q4LendState(const Q4LendState&) = delete("its copy ops point at its list and events");
   Q4LendState& operator=(const Q4LendState&) = delete("its copy ops point at its list and events");
-  void fill();      // after a prefill
+  void fill();      // after a prefill: the next lend() starts it
   void fill_now();  // at load: every copy, waited for, the rows in
   // before a decode step, when ready(): each landed batch's rows in and the next batch appended (the fill's, and a
   // segment's coming back: its rows once its last batch has landed). True when the table's rows changed (rows() to the
@@ -320,7 +322,7 @@ struct Q4LendState {
   // the fill's and the segments' batches waited for until the last has landed, every copied row in (lend()'s end state
   // at once); true when the table's rows changed
   bool finish();
-  bool ready() const;   // a fill's or a segment's oldest batch has landed: lend() has work
+  bool ready() const;   // a fill has not started, or its or a segment's oldest batch has landed: lend() has work
   // before a prefill: `staged` it may use the read ahead (else the kept regions' experts stay); `walk` its rows (up to
   // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails'); true when the table's rows changed
   bool reclaim(bool staged, uint32_t walk = kPfC);

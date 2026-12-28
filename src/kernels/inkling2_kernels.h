@@ -117,6 +117,17 @@ inline constexpr std::string_view kGlue = variant(kVariants, "glue");
 inline constexpr std::string_view kControllerGlue = variant(kVariants, "controller_glue");
 // Decode's mixes and norms, a row over 8 work-groups of one sub-group (ink_glue.cl INK_GLUE_SPLIT, bitwise).
 inline constexpr std::string_view kSplitGlue = variant(kVariants, "split_glue");
+// A controller's four launches (the mix and its A row, the down and the up projection, the blend and its norm) as one,
+// entry ink_controller on the fused chains' work-group and grid: the file of an m-row list's controllers of `streams`
+// streams (3: q, k and v; 1: the experts'). The engine binds it where the build holds it; the same bits.
+inline std::string controller_one(unsigned m, unsigned streams) {
+  return std::string(kSplitGlue) + "_ONE_M" + std::to_string(m) + "_S" + std::to_string(streams);
+}
+// Its work-group a (row, stream) fills an Xe-core, so the launch is for a card with a core a work-group: on fewer
+// cores some of them wait for a second turn and the four launches are the faster ones.
+inline constexpr bool controller_one_fits(unsigned m, unsigned streams, unsigned xe_cores) {
+  return m * streams <= xe_cores;
+}
 inline constexpr std::string_view kPrep = variant(kVariants, "prep");
 inline constexpr std::string_view kDraftRecurrent = variant(kVariants, "draft_recurrent");
 // ink_draft_argmax1's grid: a work-group a 1024 live ids (ink_draft.cl ARGMAX_CHUNK).

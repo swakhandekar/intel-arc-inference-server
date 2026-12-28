@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace server {
@@ -62,6 +63,18 @@ MtpCost MtpCost::qwen4_35b_one_card() {
 // 16; mtp_draft: a draft step over the rows.
 RowCost RowCost::qwen4_35b_one_card() { return {.mtp_draft = 0.13, .v8 = 1.86, .v16 = 3.89, .v32 = 7.95}; }
 
+// Qwen3.8-27B's row lists beside its DFlash 2 drafter at depth 4096, medians of interleaved rounds. One card, a plain step
+// of 29.09 ms: two requests' verify 31.13 / 33.10 / 35.70 ms at 2 / 8 / 16 rows, four's 36.11 / 38.05 / 48.12 at 8 / 16 /
+// 32, the draft pass 4.4 ms at 16 rows and 5.9 at 32. tp, 16.76 ms: 18.31 / 21.65 / 24.83 and 23.38 / 26.11 / 34.88, 3.2
+// and 4.6.
+RowCost RowCost::qwen38_dflash(bool tp) {
+  if (tp)
+    return {.dflash = true, .dflash8 = 0.19, .dflash32 = 0.22, .v8 = 1.292, .v16 = 1.481, .v32 = 2.005, .v2 = 1.092,
+            .request = 0.038};
+  return {.dflash = true, .dflash8 = 0.15, .dflash32 = 0.17, .v8 = 1.138, .v16 = 1.227, .v32 = 1.564, .v2 = 1.070,
+          .request = 0.045};
+}
+
 // Qwen4-35B-A3B on --parallel tp: served round costs at depth 4096, in the plain step the load measures (no served
 // round runs it: tp always drafts).
 MtpCost MtpCost::qwen4_35b_tp() {
@@ -107,10 +120,10 @@ MtpCost MtpCost::qwen4_35b_dflash_tp() {
 
 MtpCost MtpCost::tp_dflash() {
   MtpCost c;
-  // tp_dflash_test cost at depth 4096: verify(k) + commit at M = k + 1 in K = 0 iterations, and the draft (the deferred
+  // probe_tp_rows_step --time at depth 4096: verify(k) at M = k + 1 in K = 0 verifies, and the draft (the deferred
   // projection, both cards' draft lists, the host merge), the same whatever K - the block runs whole.
-  c.verify = {1.000, 1.081, 1.104, 1.156, 1.238, 1.311, 1.367, 1.417};
-  c.draft.assign(7, 3.697 / 19.083);
+  c.verify = {1.000, 1.009, 1.038, 1.075, 1.120, 1.156, 1.195, 1.225};
+  c.draft.assign(7, 2.362 / 16.755);
   return c;
 }
 
@@ -120,7 +133,7 @@ MtpCost MtpCost::dflash(bool i8_head, unsigned drafter_format, bool candidate_he
   // use the int8 table.
   c.verify = {1.000091, 1.048509, 1.102680, 1.123232, 1.170806, 1.199997, 1.228823, 1.246703};
   if (candidate_head)
-    c.verify = {1.000230, 1.041410, 1.073907, 1.105789, 1.151472, 1.180781, 1.205189, 1.221471};
+    c.verify = {1.000, 0.997, 1.010, 1.021, 1.036, 1.048, 1.067, 1.080};   // probe_qwen_rows_step --time
   const double body = drafter_format == 0 ? kDFlashDrafterBf16 : kDFlashDrafterInt8;
   double d = body + (i8_head ? kDFlashHeadInt8 : kDFlashHeadBf16);
   if (candidate_head) {
@@ -187,38 +200,6 @@ MtpCost MtpCost::inkling_dspark_tp() {
   return c;
 }
 
-namespace {
-MtpCost muse_stepped_cost(double r2, double r4, double r8, double r16, double rd) {
-  MtpCost c;
-  c.verify = {1.000, r2, r4, r4, r8, r8, r8, r8, r16, r16, r16, r16, r16, r16, r16, r16};
-  c.draft.assign(MtpCost::kMaxRows - 1, rd);
-  return c;
-}
-}  // namespace
-
-// Muse Glimmer 1.5 with its packed int4 DFlash 2 drafter: verify_spec_greedy(M) + commit_spec and propose(15) in units
-// of the plain step, interleaved medians at depths 4096 / 32768 / 131072 / 262144, measured by
-//   muse_verify_rows_bitwise_test <snapshot> <prompts-dir> --time 4096,32768,131072,262144 --draft <drafter snapshot>
-//   [--tp]
-// which prints each depth's row in this form.
-MtpCost MtpCost::muse_dflash() { return muse_stepped_cost(1.021, 1.046, 1.109, 1.292, 0.197); }
-MtpCost MtpCost::muse_dflash_tp() { return muse_stepped_cost(1.034, 1.092, 1.208, 1.554, 0.238); }
-
-std::vector<std::pair<uint32_t, MtpCost>> MtpCost::muse_dflash_by_depth(bool tp) {
-  if (tp) {
-    // two cards: plain steps 16.73 / 17.17 / 17.79 / 18.53 ms, draft pass 3.99 / 4.06 / 4.03 / 4.09 ms
-    return {{4096u, muse_stepped_cost(1.034, 1.092, 1.208, 1.554, 0.238)},
-            {32768u, muse_stepped_cost(1.041, 1.107, 1.244, 1.663, 0.236)},
-            {131072u, muse_stepped_cost(1.087, 1.150, 1.337, 1.824, 0.227)},
-            {262144u, muse_stepped_cost(1.127, 1.182, 1.400, 1.995, 0.220)}};
-  }
-  // one card: plain steps 28.27 / 28.71 / 29.86 / 31.31 ms, draft pass 5.56 / 5.55 / 5.60 / 5.60 ms
-  return {{4096u, muse_stepped_cost(1.021, 1.046, 1.109, 1.292, 0.197)},
-          {32768u, muse_stepped_cost(1.037, 1.067, 1.149, 1.376, 0.193)},
-          {131072u, muse_stepped_cost(1.066, 1.100, 1.238, 1.567, 0.188)},
-          {262144u, muse_stepped_cost(1.113, 1.142, 1.331, 1.772, 0.179)}};
-}
-
 MtpCost MtpCost::with_free_drafts() const {
   MtpCost c = *this;
   c.draft.assign(verify.empty() ? 0 : verify.size() - 1, 0.0);
@@ -250,30 +231,31 @@ MtpCost MtpCost::padded() const {
 
 AdaptiveK::AdaptiveK(const AdaptiveKOptions& opts)
     : o_(opts),
-      max_k_(std::min(opts.max_k, opts.cost.max_k())),
+      max_k_(opts.planned ? opts.max_k : std::min(opts.max_k, opts.cost.max_k())),
       s_(opts.prior * opts.prior_weight),
       t_(opts.prior_weight),
       cur_(max_k_),
       probe_gap_(opts.probe_every) {
   if (!(opts.prior_weight > 0) || !(opts.prior > 0 && opts.prior <= 1))
     throw std::invalid_argument("AdaptiveK: the prior needs 0 < prior <= 1 and a weight > 0");
-  if (o_.probe_backoff && o_.warmup == 0) cur_ = best(alpha());
+  if (o_.probe_backoff && o_.warmup == 0 && !o_.planned) cur_ = best(alpha());
 }
 
 double RowCost::verify(uint32_t rows) const {
+  if (rows >= 2 && rows <= 8 && v2 > 0) return v2 + (v8 - v2) * (rows - 2) / 6.0;
   if (rows <= 8) return 1.0 + (v8 - 1.0) * (rows > 1 ? rows - 1 : 0) / 7.0;
   return rows <= 16 ? v16 : v32;
 }
 
-double RowCost::step(const std::vector<uint32_t>& ks) const {
+double RowCost::step(const std::vector<uint32_t>& ks, const std::vector<uint32_t>& drafted) const {
   uint32_t rows = 0, deepest = 0, drafting = 0;
-  for (uint32_t k : ks) {
-    rows += k + 1;
+  for (uint32_t k : ks) rows += k + 1;
+  for (uint32_t k : drafted) {
     deepest = std::max(deepest, k);
     if (k > 0) drafting += k + 1;
   }
   const double drafts = !dflash ? mtp_draft * deepest : drafting == 0 ? 0.0 : drafting <= 8 ? dflash8 : dflash32;
-  return verify(rows) + drafts;
+  return verify(rows) + (ks.size() > 2 ? request * double(ks.size() - 2) : 0.0) + drafts;
 }
 
 std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::vector<uint32_t>& want, uint32_t budget,
@@ -285,8 +267,10 @@ std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::
 }
 
 std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
-                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost) {
-  std::vector<uint32_t> k(kept.size(), 0);
+                                   uint32_t budget, std::function_ref<double(const std::vector<uint32_t>&)> cost,
+                                   const std::vector<uint32_t>& least) {
+  std::vector<uint32_t> k = least;
+  k.resize(kept.size(), 0);
   const auto expected = [&] {
     double e = 0;
     for (size_t n = 0; n < k.size(); ++n) {
@@ -297,7 +281,9 @@ std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept,
   };
   std::vector<uint32_t> best = k, cap = want;
   double best_rate = expected() / cost(k);
-  for (size_t rows = k.size(); rows < budget;) {
+  size_t rows = k.size();
+  for (uint32_t x : k) rows += x;
+  while (rows < budget) {
     size_t pick = k.size();
     double gain = -1;
     for (size_t n = 0; n < k.size(); ++n)
@@ -316,6 +302,51 @@ std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept,
     ++rows;
     if (const double r = expected() / c; r > best_rate) {
       best_rate = r;
+      best = k;
+    }
+  }
+  return best;
+}
+
+std::vector<uint32_t> deal_retries(std::vector<uint32_t> k, const std::vector<uint32_t>& want,
+                                   const std::vector<const DraftRetry*>& retry, uint32_t budget,
+                                   std::function_ref<double(const std::vector<uint32_t>&)> cost) {
+  const bool drafting = std::ranges::any_of(k, [](uint32_t x) { return x > 0; });
+  std::vector<size_t> rows;
+  bool due = false;
+  for (size_t n = 0; n < k.size(); ++n) {
+    if (k[n] > 0 || want[n] == 0) continue;
+    due = due || retry[n]->due();
+    if (retry[n]->due() || !drafting) rows.push_back(n);
+  }
+  if (!due) return k;
+  std::ranges::stable_sort(rows, [&](size_t a, size_t b) { return retry[a]->idle > retry[b]->idle; });
+  uint32_t used = uint32_t(k.size());
+  for (uint32_t x : k) used += x;
+  const double base = drafting ? 0.0 : cost(k);
+  std::vector<uint32_t> best = k;
+  double least = std::numeric_limits<double>::infinity();
+  uint32_t tries = 0;
+  for (size_t n : rows) {
+    const std::vector<uint32_t> before = k;
+    if (used >= budget) {   // the step is full: the row with the most drafts gives one
+      const auto deepest = std::ranges::max_element(k);
+      if (*deepest < 2) break;
+      --*deepest;
+      --used;
+    }
+    k[n] = 1;
+    ++used;
+    const double c = cost(k);
+    if (std::isinf(c)) {
+      k = before;
+      used = uint32_t(k.size());
+      for (uint32_t x : k) used += x;
+      continue;
+    }
+    ++tries;
+    if (const double each = drafting ? 0.0 : (c - base) / tries; each <= least) {
+      least = each;
       best = k;
     }
   }
@@ -362,7 +393,7 @@ MtpCost cost_at_depth(const std::vector<std::pair<uint32_t, MtpCost>>& by_depth,
 }
 
 uint32_t AdaptiveK::next(uint32_t pos) {
-  if (o_.fixed) return max_k_;
+  if (o_.fixed || o_.planned) return max_k_;
   if (o_.live)
     o_.cost = o_.live(pos);
   else if (!o_.by_depth.empty())
@@ -387,7 +418,7 @@ void AdaptiveK::observe(uint32_t k, uint32_t accepted) {
     s_ = o_.decay * s_ + accepted;
     t_ = o_.decay * t_ + tried;
   }
-  if (iters_ < o_.warmup) return;
+  if (iters_ < o_.warmup || o_.planned) return;   // planned: K stays the most, and the costs may end before it
   const double a = alpha();
   const uint32_t b = best(a);
   if (b != cur_ && rate(a, b) > rate(a, cur_) * (1.0 + o_.hysteresis)) cur_ = b;
@@ -434,6 +465,7 @@ void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, do
   // the same ratio).
   const double r8 = wide_rebase ? verify_ms[7] / verify_ms[0] / row_prior_.v8 : 1.0;
   const double rd = draft_ms / verify_ms[0] / row_prior_.mtp_draft;
+  row_prior_.v2 *= r8;
   row_prior_.v8 *= r8;
   row_prior_.v16 *= r8;
   row_prior_.v32 *= r8;

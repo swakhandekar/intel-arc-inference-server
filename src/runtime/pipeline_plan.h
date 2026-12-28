@@ -3,7 +3,7 @@
 #include <vector>
 #include "model/model_desc.h"
 
-// The loaded weights by where they go, device-free (cli::fits_one_card's sum).
+// The loaded weights by where they go, device-free.
 namespace runtime {
 
 // The loaded weights' device bytes by where they go.

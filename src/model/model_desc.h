@@ -72,6 +72,10 @@ struct ModelDesc {
   // loader's single source of truth. Element counts and offsets follow
   // this descriptor's shapes (`small_layout()`); built with the descriptor.
   std::vector<SmallTensor> small_gdn, small_fa;
+  // The int8 prompt pass launches its own binary of the GDN's intra-chunk stages, where one is built
+  // (runtime::prefill::gdn_intra_variant). That binary rounds more than the bf16 pass's, so a model takes it only where
+  // its loss is judged against fp32 references.
+  bool gdn_intra_i8 = false;
 
   // the split-K width of the partials the FFN leaves for the next
   // residual fold (the next layer's input norm, or the final norm): the

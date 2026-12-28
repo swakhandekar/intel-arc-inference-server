@@ -80,11 +80,15 @@ void test_given_times() {
   CHECK_NEAR(r.ms(RoundPart::DraftWait), 4.0, 1e-9);
   CHECK_NEAR(r.ms(RoundPart::VerifyRows), 1.0, 1e-9);
   CHECK_NEAR(r.ms(RoundPart::VerifyWait), 27.5, 1e-9);
+  r.drafts(7, 3, 2);
+  r.drafts(3, 1, 1);
+  r.planned(6, true);
   CHECK_EQ(r.end(16, at(45.5)),
            std::string("12345.678 round 45.50 ms 16 requests | grants 1.00 prompt 0.00 choose 2.00 | "
                        "draft 2 waits: build 1.00 submit 0.50 wait 4.00 read 1.50 | "
                        "verify 1 waits: build 2.00 submit 0.50 rows 1.00 wait 27.50 read 0.50 | "
-                       "accept 0.50 commit 0.50 streams 1.50 ends 1.00 rest 0.50"));
+                       "accept 0.50 commit 0.50 streams 1.50 ends 1.00 rest 0.50 | "
+                       "drafts 10 checked 4 kept 3 most 3 planned 6 trees 1"));
   // the time between two rounds belongs to the later one
   r.begin(RoundPart::Grants, at(45.75));
   r.enter(RoundPart::Rest, at(46));

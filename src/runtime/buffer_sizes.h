@@ -380,10 +380,10 @@ struct SlotSizes {
 static_assert(gs::sizes_problem<SlotSizes, EngineSnap>().empty(), gs::sizes_problem<SlotSizes, EngineSnap>());
 struct SlotDims {
   static constexpr uint32_t kMaxSeqs = 8;         // the sequences of one card
-  // the sequences of a tensor-parallel pair (runtime::TpEngine): the row lists' 8 rows hold 8 plain rows, and each
-  // card holds half of every sequence's KV
-  static constexpr uint32_t kMaxTpSeqs = 8;
-  // All zero at seqs = 1. `seqs` in [1, kMaxTpSeqs] (one card's engine holds kMaxSeqs). `kv_pages`: the page table's entries -
+  // the sequences of a tensor-parallel pair (runtime::TpEngine): the 16-row list holds a row of each, and each card
+  // holds half of every sequence's KV
+  static constexpr uint32_t kMaxTpSeqs = 16;
+  // At seqs = 1 the row lists' Control and tables beside a page table of `kv_pages` entries, or without one nothing. `seqs` in [1, kMaxTpSeqs] (one card's engine holds kMaxSeqs). `kv_pages`: the page table's entries -
   // every sequence's table as long as the per-request cap, runtime::pool_table_pages. Without MTP a further slot holds one GDN state (
   // beside a drafter too - its committed rows stay pending, EngineSizes::gdn_pend).
   static SlotSizes sizes(const model::ModelDesc& desc, uint32_t seqs, bool mtp, uint32_t kv_pages = 0)
@@ -398,6 +398,8 @@ struct SlotDims {
   static size_t gather_control_at(uint32_t seqs);     // the head's input gather (MTP)
   static size_t draft_control_at(uint32_t seqs);      // the row draft list's head Control (MTP)
   static size_t rows_table_at(uint32_t seqs);         // runtime::BatchRowTable, the main rows
+  // the main rows' TreeRow of a list of draft trees, in the allocation the card already takes over for the row table
+  static size_t tree_table_at(uint32_t seqs);
   static size_t head_table_at(uint32_t seqs);         // the head's rows (MTP)
   static size_t draft_table_at(uint32_t seqs);        // the row draft list's head rows (MTP)
 };
@@ -471,8 +473,10 @@ struct EngineDims {
 // non-empty, strictly ascending and every entry < desc.layers. Host only (tests/runtime/dflash_engine_host_test).
 std::vector<std::vector<uint32_t>> tap_sites(const model::ModelDesc& desc, const std::vector<uint32_t>& layers);
 
-// The most runs one prompt pass carries (Engine::prefill_runs): a card's sequence slots.
-inline constexpr uint32_t kMaxPassRuns = 8;
+// The most runs one prompt pass carries (Engine::prefill_runs): every request of the largest server.
+inline constexpr uint32_t kMaxPassRuns = SlotDims::kMaxTpSeqs;
+// ... and its parts: a run with a snapshot point inside is two, its state copied between them.
+inline constexpr uint32_t kMaxPassParts = 2 * kMaxPassRuns;
 // `Engine::prefill`'s MTP hidden rows, bf16 [chunk_cap + 1][hidden],
 // allocated on the first prefill of an engine that carries the head.
 size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap);
@@ -480,7 +484,7 @@ size_t mtp_prefill_hidden_bytes(const model::ModelDesc& desc, uint32_t chunk_cap
 // each: the MTP head's hidden rows (mtp_prefill_hidden_bytes; row 0 carries the last chunk's row into the next - a
 // restore's prefill starts again from the head's hh row 0) and a drafter's tap staging (TapVerifyDims::
 // prefill_taps_bytes; written for the chunk's rows before they are projected).
-// A prompt pass of several runs (Engine::prefill_runs) holds one more MTP hidden row a run (each run's row 0 is its
+// A prompt pass of several runs (Engine::prefill_runs) holds one more MTP hidden row a part (each part's row 0 is its
 // own h_{pos-1}), and without the head one normed head row a run (head_rows).
 struct EnginePrefillSizes {
   [[=gs::scratch]] size_t mtp_hid = 0;

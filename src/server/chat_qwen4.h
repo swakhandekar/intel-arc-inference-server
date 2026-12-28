@@ -51,7 +51,7 @@ std::vector<PromptPiece> qwen4_prompt(const nlohmann::ordered_json& messages, co
                                       const std::map<size_t, std::vector<uint32_t>>* reasoning_ids = nullptr);
 
 // The ids of a prompt in pieces: each special piece through tok.encode(text, false) (the added tokens matched), each
-// other through tok.encode_plain(text), joined. With `memo` (the serial server's prompts, one at a time), the ids of the
+// other through tok.encode_plain(text), joined. With `memo` (the requests' prompts, one at a time), the ids of the
 // previous prompt's leading pieces that are unchanged are kept, and the memo then holds this prompt's.
 struct PieceMemo {
   std::vector<std::pair<PromptPiece, std::vector<uint32_t>>> pieces;

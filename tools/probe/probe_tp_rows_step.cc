@@ -16,6 +16,8 @@
 // tools/probe/step_budget.py's line form ("launch <rows>-row <us> us d<card> <layer> <entry> <variant>").
 // --arms n x rows,...: these row arms only (up to 8 requests), each profiled after its rounds under a "== rows profile"
 // line.
+// --time depth x requests,...: only the lists' costs with DFlash, by requests, rows and depth in one load (rows_time.h),
+// the prompts read with the int8 pass. B70_KV_CACHE names the KV cache.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -37,6 +39,7 @@
 #include "loader/snapshot.h"
 #include "runtime/dflash/tp_dflash_drafter.h"
 #include "runtime/tp_engine.h"
+#include "rows_time.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -73,6 +76,39 @@ void report(const std::string& name, const Parts& p, uint32_t rounds, uint32_t n
               name.c_str(), p.wall / r, p.draft / r, p.verify / r, p.commit / r,
               (p.wall - p.draft - p.verify - p.commit) / r, p.kept / r / n, p.kept / r / n * 1e3 / (p.wall / r),
               p.kept * 1e3 / p.wall, static_cast<unsigned long long>(p.ids));
+}
+
+// --time: one round of an arm (one request on its own lists, several as a row step).
+rows_time::Ms timed(TpEngine& e, const rows_time::Arm& a) {
+  const uint32_t n = uint32_t(a.k.size());
+  rows_time::Ms ms;
+  const auto t0 = Clock::now();
+  std::vector<TpEngine::Run> runs;
+  std::vector<TpEngine::DraftRun> dr;
+  for (uint32_t s = 0; s < n; ++s) {
+    runs.push_back({s, a.k[s]});
+    dr.push_back({s, a.drafted, 0.0f, 0});
+  }
+  e.select(0);
+  if (n == 1) (void)e.draft_tap(a.drafted, 0.0f, 0);
+  else e.draft_tap_rows(dr);
+  ms.draft = ms_since(t0);
+  const auto t1 = Clock::now();
+  if (n == 1) e.verify(a.k[0]);   // the drafter's tails run at its front: the drafts are in the Controls after it
+  else e.verify_rows(runs);
+  ms.verify = ms_since(t1);
+  const uint32_t* out = n == 1 ? e.verify_ids() : e.rows_ids();
+  uint32_t r0 = 0;
+  for (uint32_t s = 0; s < n; ++s) {
+    e.select(s);
+    const uint32_t* const d = e.slot_control(0)->cur_token + 1;
+    uint32_t j = 0;
+    while (j < a.k[s] && d[j] == out[r0 + j]) ++j;
+    e.commit(j, out[r0 + j], /*defer_projection=*/true);
+    r0 += a.k[s] + 1;
+  }
+  ms.round = ms_since(t0);
+  return ms;
 }
 
 void lone(TpEngine& e, bool dflash, uint32_t k, uint32_t rounds) {
@@ -188,13 +224,14 @@ void rows(TpEngine& e, bool dflash, uint32_t n, uint32_t k, uint32_t rounds) {
 
 int run(int argc, char** argv) {
   if (argc < 3 || (std::string(argv[2]) == "dflash" && argc < 4)) {
-    std::fprintf(stderr, "usage: probe_tp_rows_step SNAPSHOT dflash DRAFTER | mtp [--depth N] [--rounds N] [--profile N] [--launches] [--arms NxR,..] [--deterministic]\n");
+    std::fprintf(stderr, "usage: probe_tp_rows_step SNAPSHOT dflash DRAFTER | mtp [--depth N] [--rounds N] [--profile N] [--launches] [--arms NxR,..] [--no-deterministic] [--time DxN,..]\n");
     return 2;
   }
   const bool dflash = std::string(argv[2]) == "dflash";
   uint32_t depth = 4096, rounds = 32;
-  runtime::TpOptions opt;   // --deterministic: the lists b70-serve runs
+  runtime::TpOptions opt;   // the lists b70-serve runs; --no-deterministic: each in its fastest form, to price them
   std::vector<std::pair<uint32_t, uint32_t>> arms;   // --arms: requests, rows a request
+  std::vector<rows_time::Stage> stages;              // --time
   for (int i = dflash ? 4 : 3; i < argc; i += 2) {
     const std::string a = argv[i];
     if (a == "--launches") {
@@ -202,8 +239,8 @@ int run(int argc, char** argv) {
       --i;
       continue;
     }
-    if (a == "--deterministic") {
-      opt.deterministic = true;
+    if (a == "--deterministic" || a == "--no-deterministic") {
+      opt.deterministic = a == "--deterministic";   // the default
       --i;
       continue;
     }
@@ -213,6 +250,10 @@ int run(int argc, char** argv) {
       for (std::string p; std::getline(in, p, ',');)
         arms.emplace_back(std::stoul(p), std::stoul(p.substr(p.find('x') + 1)));
       g_arms = true;
+      continue;
+    }
+    if (a == "--time") {
+      stages = rows_time::stages(argv[i + 1]);
       continue;
     }
     const uint32_t v = uint32_t(std::atoi(argv[i + 1]));
@@ -227,8 +268,9 @@ int run(int argc, char** argv) {
   }
   uint32_t seqs = dflash ? 4 : 8;
   for (const auto& [n, m] : arms) seqs = std::max(seqs, n);
-  const uint32_t cap = 32768;
-  const uint32_t pages = seqs * cap / runtime::kKvPage, max_len = pages * runtime::kKvPage;
+  for (const rows_time::Stage& st : stages) seqs = std::max(seqs, st.requests);
+  const uint32_t max_len = seqs * 32768, pages = max_len / runtime::kKvPage;
+  const uint32_t cap = stages.empty() ? 32768 : max_len;
   l0::Context d0(0u);
   l0::Context d1(d0, 1u);
   const model::TpCrossing c = runtime::kTpDefaultCrossing;
@@ -245,11 +287,28 @@ int run(int argc, char** argv) {
                                                                   std::move(halves), max_len, 7,
                                                                   runtime::CaptureOptions{}, seqs);
   }
-  TpEngine e(d0, d1, std::move(cards), max_len, opt, runtime::KvCache::Bf16, drafter.get(),
+  TpEngine e(d0, d1, std::move(cards), max_len, opt, runtime::default_kv_cache(), drafter.get(),
              std::vector<uint32_t>(seqs, cap), pages);
   if (drafter) drafter->attach(e);
   std::printf("tp pool: %u pages, %u requests up to %u, depth %u, max_rows %u, %s\n", pages, seqs, cap, depth,
               e.max_rows(), dflash ? "DFlash" : "MTP");
+  if (!stages.empty()) {
+    e.set_prefill_backend(runtime::PrefillBackend::L0Int8);
+    for (const rows_time::Stage& st : stages) {
+      for (uint32_t s = st.requests; s < seqs; ++s) {   // their pages first: the others may need them
+        e.select(s);
+        e.reset();
+      }
+      for (uint32_t s = 0; s < st.requests; ++s) {
+        e.select(s);
+        std::vector<uint32_t> ids(st.depth - e.pos());
+        for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = file[(size_t(s) * depth + e.pos() + i) % file.size()];
+        e.prefill(ids);
+      }
+      rows_time::run(st, rounds, /*joined=*/false, [&](const rows_time::Arm& a) { return timed(e, a); });
+    }
+    return 0;
+  }
   for (uint32_t s = 0; s < seqs; ++s) {
     std::vector<uint32_t> ids(depth);
     for (uint32_t i = 0; i < depth; ++i) ids[i] = file[(size_t(s) * depth + i) % file.size()];

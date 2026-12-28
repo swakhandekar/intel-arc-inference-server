@@ -77,9 +77,9 @@ class Call {
   //      pf_gdn_intra, one work-group per (v-head, 64-row sub-chunk), the scan's inputs in its layouts. Judged, not
   //      bitwise against pf_gdn_wy's four (DPAS dots, a blocked solve, T as hi / lo limbs; Q1-Q4 bf16 as before).
   //      Every walk binds it: one card and a pipeline stage at 16 / 48 heads (Qwen3.8's binary), a tensor-parallel
-  //      card at 8 / 24 (pf_gdn_intra_GK8V24), INTRA_WU2 both. b.A is not read.
+  //      card at 8 / 24 (pf_gdn_intra_GK8V24), INTRA_WU2 both; b.intra names the int8 pass's own. b.A is not read.
   void intra() const {
-    cx_.launch(kc_(kernels::pf_gdn_intra_variant(b_.k_heads, kv_), "pf_gdn_intra"), kv_, nch_, 1,
+    cx_.launch(kc_(b_.intra.empty() ? kernels::pf_gdn_intra_variant(b_.k_heads, kv_) : b_.intra, "pf_gdn_intra"), kv_, nch_, 1,
                {PtrArg(b_.xb), PtrArg(b_.g), PtrArg(b_.beta), PtrArg(b_.w), PtrArg(b_.u), PtrArg(b_.A2), arg_val(C_)});
     prefill::profile_wait(cx_, Phase::kGdnWu);
   }

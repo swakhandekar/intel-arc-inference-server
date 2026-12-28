@@ -1733,6 +1733,9 @@ int main(int argc, char** argv) {
   // a tp card's half (card 1's real ids end at 123917) and Kolibri-1's 128000-row head at C 128
   check_readback(e, kd::candidate_half_variant(123917, 64), kd::kTpVocabHalf, 123917, 64);
   check_readback(e, "df_candidate_R7_N128000_U127998_K128", 128000, 127998, 128);
+  // Muse Glimmer 1.5's logits rows, one card's and a tp card's half
+  check_readback(e, "muse_candidates_K64", 202048, 202048, 64);
+  check_readback(e, "muse_candidates_K64_TP", 101024, 101024, 64);
   spine_attn(e, false);
   CHECK(draft_attn(e, false, "") == 0);
   CHECK(sixteen_in_one(e));

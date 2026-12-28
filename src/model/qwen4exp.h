@@ -175,6 +175,10 @@ struct Qwen4ExpDesc {
   // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
   // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
   bool pf_int8 = false;
+  // The int8 pass launches its own binary of the GDN's intra-chunk stages, where one is built (ModelDesc::gdn_intra_i8):
+  // Qwen4-35B-A3B. Not Flash-Next, where its loss is not judged; a tensor-parallel card of it has Qwen3.8's 8 / 24
+  // heads and so the same binaries.
+  bool gdn_intra_i8 = false;
   // Not the checkpoint's either: a vision tower is loaded (`--vision`), so the target's attention and indexer preps
   // bind their M-RoPE twins (kernels::qwen4exp::shapes_of gives the set's kMropeSets form) and every prompt chunk
   // stages its rotary positions; false binds the plain binaries at index positions.

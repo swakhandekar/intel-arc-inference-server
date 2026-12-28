@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include "common/bf16.h"
+#include "common/host_memory.h"
 #include "loader/qwen4exp_ple_reader.h"   // kQ4PleCacheRows
 #include "loader/quant.h"
 
@@ -278,13 +279,8 @@ void check_q4_host_fit(size_t ple_bytes, size_t mirror_bytes, size_t prefix_byte
 }
 
 size_t q4_mem_available() {
-  std::ifstream f("/proc/meminfo");
-  std::string key;
-  size_t kb = 0;
-  std::string unit;
-  while (f >> key >> kb >> unit)
-    if (key == "MemAvailable:") return kb * 1024;
-  return 0;
+  const common::HostMemory m = common::host_memory();
+  return m.known ? m.available : 0;
 }
 
 std::string q4_ple_dir(const std::string& snapshot_dir) {

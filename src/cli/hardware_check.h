@@ -46,6 +46,7 @@ inline CardPair active_pair = {0, 1};
 
 struct Hardware {
   uint32_t cards = 0;       // active cards usable by the engine: 1, 2 or 4
+  std::string no_peer;      // why only one of two or three visible cards is usable ("" otherwise)
   uint32_t visible = 0;     // visible supported cards before 2-of-3 reduction
   size_t card_bytes = 0;    // smallest active card's memory (zeDeviceGetMemoryProperties)
   bool experimental = false;
@@ -131,7 +132,8 @@ inline std::vector<std::pair<uint32_t, uint32_t>> candidate_probe_pairs(uint32_t
   return out;
 }
 
-// The pairing rule over the peer access matrix and the measured pair bandwidths (GB/s, symmetric).
+// The pairing rule over the peer access matrix and the measured pair bandwidths (GB/s, symmetric); {} for one card, and for
+// two or three no two of which can access each other's memory.
 inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vector<std::vector<bool>>& peer,
                                                const std::vector<std::vector<double>>& bw,
                                                std::vector<double>* out_bw = nullptr) {
@@ -139,10 +141,7 @@ inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vecto
   if (out_bw) out_bw->clear();
   if (n_gpus <= 1) return {};
   if (n_gpus == 2) {
-    if (!peer_both(peer, 0, 1))
-      throw std::runtime_error("two GPUs visible but they cannot access each other's memory (zeDeviceCanAccessPeer is "
-                               "false; docs/01-hardware.md) - b70 needs peer access between its two cards; run on one "
-                               "with ZE_AFFINITY_MASK=0");
+    if (!peer_both(peer, 0, 1)) return {};
     return {{0, 1}};
   }
   if (n_gpus == 3) {
@@ -158,9 +157,7 @@ inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vecto
           best_bw = bw[i][j];
         }
       }
-    if (!have)
-      throw std::runtime_error("three GPUs visible but no two can access each other's memory (zeDeviceCanAccessPeer "
-                               "is false; docs/01-hardware.md) - run on one with ZE_AFFINITY_MASK=0");
+    if (!have) return {};
     if (out_bw) out_bw->push_back(best_bw);
     return {best};
   }
@@ -199,14 +196,17 @@ inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, const std::
   hw.visible = uint32_t(gpus.size());
   hw.gpus = gpus;
   hw.pairs = select_best_pairs(hw.visible, peer, bw, &hw.pair_bw_gbps);
-  hw.cards = hw.visible == 1 ? 1u : (hw.visible == 4 ? 4u : 2u);
+  hw.cards = hw.pairs.empty() ? 1u : (hw.visible == 4 ? 4u : 2u);
+  if (hw.visible > 1 && hw.pairs.empty())
+    hw.no_peer = std::string(hw.visible == 2 ? "the two visible cards cannot" : "no two of the three visible cards can") +
+                 " access each other's memory (zeDeviceCanAccessPeer is false; docs/01-hardware.md)";
   for (size_t i = 0; i < gpus.size(); ++i)
     hw.experimental |= card_model(gpus[i].device_id)->support == CardSupport::Experimental;
   auto min_mem = [&](uint32_t idx) {
     const size_t m = gpus[idx].memory_bytes;
     if (hw.card_bytes == 0 || m < hw.card_bytes) hw.card_bytes = m;
   };
-  if (hw.visible == 1) {
+  if (hw.pairs.empty()) {
     min_mem(0);
   } else {
     for (const CardPair& p : hw.pairs) {

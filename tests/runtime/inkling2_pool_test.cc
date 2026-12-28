@@ -18,7 +18,8 @@
 //   S1  a snapshot crosses the engines: the one-request engine's state and KV after the code prompt and 8 steps,
 //       restored into request 2 of the pool's, gives its next 16 ids; saved again from request 2 it is the same bytes
 //       (so it restores into the one-request engine too), and restored into request 0 it gives the same 16 ids.
-// argv[3]: kv8 (the int8 cache), int8 (the int8 prompt pass on it), else bf16.
+// argv[3]: kv8 (the int8 cache), int8 (the int8 prompt pass on it), else bf16; behind=<drafter>: the next round's draft
+// submitted behind the running row step (tests/runtime/behind_rounds.h), nothing else.
 //   inkling2_pool_test <snapshot> <golden dir> dflash=<DFlash 2 drafter> [kv8]: the drafter (packed int4) instead -
 //   D1  a request alone is the one-request DFlash 2 engine: the code prompt and 6 one-submission rounds at K 3, the
 //   same ids;
@@ -38,11 +39,18 @@
 //       the candidates' logits within 1 (D2's bar);
 //   E2  eight requests' rounds together at K 1 (the 16-row step, a commit over both groups' rings) against each
 //       request's rounds alone, equal as D3's; then E1 again from the state the rounds left.
+//   inkling2_pool_test <snapshot> <golden dir> pause=<DFlash 2 drafter> [kv8]: a request paused in its answer and
+//   resumed through cli::InklingSlotsEngine (pause_check.h).
+//   inkling2_pool_test <snapshot> <prompts.jsonl> record=<DFlash 2 drafter> <out> [max_ids=256] [seconds=240]: writes the
+//   drafter's candidates along the target's own answers (draft_recorder.h), 7 rows at every position, greedily and sampled
+//   as its generation_config.json asks.
 //   R1..R3 (both forms) several requests' prompts in one prompt pass (Engine::prefill_runs): R1 one run is prefill()
 //       (the same first id and the next 24 ids / rounds); R2 two requests' last 700 ids and four requests' last 256 as
 //       one pass, each request's ids (24 greedy steps, or 6 rounds at K 3 with the drafter) against its alone prefill
 //       of the same cuts - equal, or parting at a near-tie of the lone row; R3 a request outside the pass keeps its
-//       next ids.
+//       next ids; R4 a prompt read in cut calls beside a decoding request (tests/runtime/cut_calls.h); R5 two prompts read
+//       in two shared passes, the first with the prompts' ends as `reach`: each request stands behind the rows it read
+//       after each pass, and its first id is that of the same cuts read alone, or a near-tie.
 // No snapshot or golden prompts: SKIP (77).
 #include <algorithm>
 #include <cmath>
@@ -59,10 +67,24 @@
 #include <vector>
 
 #include "check.h"
+#include "cli/slots_engine.h"
 #include "golden/forced_judge.h"
 #include "golden/golden_common.h"
 #include "l0/context.h"
+#include "runtime/inkling2_behind.h"
+#include "runtime/cut_calls.h"
 #include "runtime/inkling2/inkling2_engine.h"
+#include "runtime/pause_check.h"
+#ifdef B70_HAVE_TOKENIZER
+#include <optional>
+
+#include "loader/snapshot.h"
+#include "runtime/draft_recorder.h"
+#include "server/chat_format.h"
+#include "server/openai.h"
+#include "server/spec_accept.h"
+#include "tokenizer/chat_template.h"
+#endif
 
 namespace {
 namespace ri = runtime::inkling2;
@@ -109,9 +131,10 @@ std::vector<std::vector<uint32_t>> windows(const std::vector<uint32_t>& agentic)
   return out;
 }
 
-// R1-R3: several requests' prompts in one pass. `follow(e, first)`: the request's next ids after its prompt (greedy
+// R1-R5: several requests' prompts in one pass, and one in cut calls. `follow(e, first)`: the request's next ids after its prompt (greedy
 // steps, or drafted rounds).
-bool runs_sections(Engine& e, const std::vector<std::vector<uint32_t>>& prompts, uint32_t chunk,
+bool runs_sections(Engine& e, const std::vector<std::vector<uint32_t>>& prompts, const std::vector<uint32_t>& cut_ids,
+                   uint32_t chunk,
                    const std::function<std::vector<uint32_t>(Engine&, uint32_t)>& follow) {
   bool ok = true;
   const auto pass = [&](const std::vector<std::pair<uint32_t, std::vector<uint32_t>>>& runs) {
@@ -200,11 +223,65 @@ bool runs_sections(Engine& e, const std::vector<std::vector<uint32_t>>& prompts,
     std::printf("R3: request 3 beside a pass of requests 0 and 2: %s\n", after == ref ? "its ids (PASS)" : "MOVED - FAIL");
     ok &= after == ref;
   }
+  {   // R4
+    const std::vector<uint32_t> ids(cut_ids.begin(), cut_ids.begin() + 4032);
+    e.select(1);
+    e.reset();
+    uint32_t other = e.prefill(prompts[1], chunk);
+    CutHooks<Engine> h;
+    h.prefill = [&](std::span<const uint32_t> part) { return e.prefill(part, chunk); };
+    h.run = [&](const Engine::PrefillRunIn& r, uint32_t) {
+      e.prefill_runs({&r, 1});
+      return r.last ? e.prefill_head(r.slot) : 0u;
+    };
+    h.follow = [&](uint32_t next) { return follow(e, next); };
+    h.beside = [&] { other = e.append(other); };
+    ok &= cut_calls(e, 0, ids, std::vector<CutCase>{{448, 0}, {1344, 0}}, h) == 0;
+  }
+  {   // R5
+    constexpr uint32_t half = 1024;
+    const auto shared = [&](uint32_t from, bool last) {
+      std::vector<Engine::PrefillRunIn> in;
+      for (uint32_t q : {0u, 1u}) {
+        const uint32_t end = uint32_t(prompts[q].size());
+        in.push_back({q, prompts[q].data() + from, last ? end - from : half, last, end});
+      }
+      e.prefill_runs(in);
+      bool stands = true;
+      for (uint32_t q : {0u, 1u}) {
+        e.select(q);
+        stands &= e.position() == (last ? uint32_t(prompts[q].size()) : half);
+      }
+      return stands;
+    };
+    uint32_t alone[2];
+    std::vector<float> row[2];
+    for (uint32_t q : {0u, 1u}) {
+      e.select(q);
+      e.reset();
+      e.prefill({prompts[q].data(), half}, chunk);
+      alone[q] = e.prefill({prompts[q].data() + half, prompts[q].size() - half}, chunk);
+      row[q].resize(D::vocab_used);
+      e.read_prefill_logits(row[q]);
+      e.reset();
+    }
+    const bool first = shared(0, false), second = shared(half, true);
+    std::printf("R5: two prompts in two shared passes stand behind the rows they read: %s\n",
+                first && second ? "PASS" : "ELSEWHERE - FAIL");
+    ok &= first && second;
+    for (uint32_t q : {0u, 1u}) {
+      const uint32_t id = e.prefill_head(q);
+      const bool same = id == alone[q] || near_tie(row[q], alone[q], id);
+      std::printf("R5: request %u's first id %u, alone %u: %s\n", q, id, alone[q], same ? "PASS" : "FAIL");
+      ok &= same;
+    }
+  }
   return ok;
 }
 
 // ---- the DFlash 2 drafter (D1-D4) --------------------------------------------------------------------------------
-int dflash_main(const std::string& snapshot, const std::string& golden, const std::string& drafter, bool kv8) {
+int dflash_main(const std::string& snapshot, const std::string& golden, const std::string& drafter, bool kv8,
+                bool pause = false) {
   if (!std::filesystem::exists(drafter)) {
     std::puts("SKIP: no DFlash 2 drafter");
     return 77;
@@ -217,6 +294,13 @@ int dflash_main(const std::string& snapshot, const std::string& golden, const st
                                                    std::vector<uint32_t>(agentic.end() - 200, agentic.end())};
   l0::Context ctx(0);
   constexpr uint32_t chunk = ri::kPrefillRows;
+  if (pause) {
+    Engine e(ctx, checkpoint, runtime::PoolShape{4, 16, 16384}, true, chunk, kv8);
+    cli::InklingSlotsEngine se(e, D::vocab_used, 7, false, false, ri::kRows, true);
+    const bool ok = pause_check::run(se, prompts[2], chat, 7);
+    std::printf("inkling2_pool_test pause: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+  }
   // D1: a lone request's rounds
   const auto rounds = [](Engine& e, uint32_t next) {
     std::vector<uint32_t> out;
@@ -379,7 +463,7 @@ int dflash_main(const std::string& snapshot, const std::string& golden, const st
   }
   std::printf("inkling2_pool_test OK (DFlash 2, %s cache)\n", kv8 ? "int8" : "bf16");
   // R1-R3 with the drafter: each request's rounds after its prompt
-  if (!runs_sections(e, windows(agentic), chunk, [](Engine& en, uint32_t next) {
+  if (!runs_sections(e, windows(agentic), agentic, chunk, [](Engine& en, uint32_t next) {
         std::vector<uint32_t> out;
         for (uint32_t i = 0; i < 6; ++i) next = en.step_drafted(next, 3, out);
         out.push_back(next);
@@ -390,7 +474,8 @@ int dflash_main(const std::string& snapshot, const std::string& golden, const st
 }
 
 // ---- eight requests beside the DFlash 2 drafter (E1, E2) ----------------------------------------------------------
-int eight_main(const std::string& snapshot, const std::string& golden, const std::string& drafter, bool kv8) {
+int eight_main(const std::string& snapshot, const std::string& golden, const std::string& drafter, bool kv8,
+               bool behind = false) {
   if (!std::filesystem::exists(drafter)) {
     std::puts("SKIP: no DFlash 2 drafter");
     return 77;
@@ -409,6 +494,7 @@ int eight_main(const std::string& snapshot, const std::string& golden, const std
   constexpr uint32_t chunk = ri::kPrefillRows, kN = 8;
   Engine e(ctx, checkpoint, runtime::PoolShape{kN, 32, 16384}, true, chunk, kv8);
   CHECK(e.batched_draft());
+  if (behind) return ri::behind(e, checkpoint.desc().draft, 1, prompts, chunk);
   std::vector<uint32_t> next(kN);
   const auto prefill_all = [&] {
     for (uint32_t s = 0; s < kN; ++s) {
@@ -489,13 +575,90 @@ int eight_main(const std::string& snapshot, const std::string& golden, const std
 
 }  // namespace
 
+#ifdef B70_HAVE_TOKENIZER
+// One answer of up to max_ids ids by plain steps, a draft at each of its positions but the last.
+draft_recorder::Answer record_answer(Engine& e, const std::vector<uint32_t>& prompt, uint32_t max_ids,
+                                     const std::vector<uint32_t>& eos, const server::Sampling& s) {
+  draft_recorder::Answer r;
+  r.ids = prompt;
+  r.n_prompt = uint32_t(prompt.size());
+  const uint64_t key = server::noise_key(s);
+  std::vector<float> row(D::vocab_used);
+  const auto pick = [&](uint32_t best, uint32_t pos, const auto& read) {
+    if (s.greedy) return best;
+    read();
+    return server::draw(server::filter_probs(row.data(), D::vocab_used, s), {key, pos});
+  };
+  e.reset();
+  uint32_t cur = 0;
+  for (size_t at = 0; at < prompt.size();) {
+    const size_t n = std::min<size_t>(e.prefill_rows(), prompt.size() - at);
+    cur = e.prefill(std::span(prompt).subspan(at, n), e.prefill_rows());
+    at += n;
+  }
+  cur = pick(cur, r.n_prompt - 1, [&] { e.read_prefill_logits(row); });
+  r.ids.push_back(cur);
+  while (!std::ranges::contains(eos, cur) && r.ids.size() - prompt.size() < max_ids) {
+    e.propose(cur, ri::kRows - 1, s.greedy ? 0.0f : server::dflash_temperature(s), key);
+    r.draft(e.draft_out(), e.draft_pairs(), ri::kRows - 1, cur);
+    const uint32_t pos = e.position(), best = e.verify({&cur, 1})[0];
+    cur = pick(best, pos, [&] { e.read_logits(0, row); });
+    e.commit(1);
+    r.ids.push_back(cur);
+    ++r.steps;
+  }
+  return r;
+}
+
+int record_main(const std::string& snapshot, const std::string& drafter, const std::string& prompts,
+                const std::string& out, uint32_t max_ids, double seconds) {
+  const std::string dir = loader::resolve_snapshot(snapshot);
+  const chat::Template tmpl(dir);
+  const server::ChatFormat format = server::ChatFormat::inkling();
+  constexpr uint32_t kMaxLen = 40960;
+  std::ifstream file(dir + "generation_config.json");
+  const nlohmann::json config = nlohmann::json::parse(file);
+  const std::vector<uint32_t> eos = server::generation_eos_ids(config);
+  std::optional<l0::Context> ctx;
+  std::optional<Engine> e;
+  return draft_recorder::record(
+      {ri::kRows - 1, kMaxLen, server::generation_sampling(config), dir + "tokenizer.json"},
+      [&](const nlohmann::ordered_json& req) {
+        const bool thinking = req.value("enable_thinking", false);
+        const nlohmann::json kwargs = server::request_template_kwargs(format, nullptr, nullptr, thinking);
+        return tmpl.render(server::template_messages(format, req.at("messages")),
+                           req.value("tools", nlohmann::ordered_json()), thinking, kwargs) +
+               server::inkling_prompt_end(format, kwargs, thinking);
+      },
+      [&](const std::vector<uint32_t>& prompt, uint32_t most, const server::Sampling& s) {
+        if (!e) {
+          ctx.emplace(0);
+          e.emplace(*ctx, loader::Inkling2Checkpoint(snapshot, drafter), kMaxLen, true, ri::kPrefillRows);
+          CHECK(e->dflash());
+          e->keep_draft_pairs();
+        }
+        return record_answer(*e, prompt, most, eos, s);
+      },
+      prompts, out, max_ids, seconds);
+}
+#endif
+
 int main(int argc, char** argv) {
   CHECK(argc >= 3);
   const std::string snapshot = argv[1], golden = argv[2];
+#ifdef B70_HAVE_TOKENIZER
+  if (argc > 4 && std::string_view(argv[3]).starts_with("record="))
+    return record_main(snapshot, std::string(argv[3]).substr(7), golden, argv[4],
+                       argc > 5 ? uint32_t(std::stoul(argv[5])) : 256u, argc > 6 ? std::stod(argv[6]) : 240.0);
+#endif
   if (argc > 3 && std::string_view(argv[3]).starts_with("dflash="))
     return dflash_main(snapshot, golden, std::string(argv[3]).substr(7), argc > 4 && std::string(argv[4]) == "kv8");
+  if (argc > 3 && std::string_view(argv[3]).starts_with("pause="))
+    return dflash_main(snapshot, golden, std::string(argv[3]).substr(6), argc > 4 && std::string(argv[4]) == "kv8", true);
   if (argc > 3 && std::string_view(argv[3]).starts_with("dflash8="))
     return eight_main(snapshot, golden, std::string(argv[3]).substr(8), argc > 4 && std::string(argv[4]) == "kv8");
+  if (argc > 3 && std::string_view(argv[3]).starts_with("behind="))
+    return eight_main(snapshot, golden, std::string(argv[3]).substr(7), argc > 4 && std::string(argv[4]) == "kv8", true);
   const std::string mode = argc > 3 ? argv[3] : "";
   const bool int8_pass = mode == "int8", kv8 = int8_pass || mode == "kv8";
   if (!std::filesystem::exists(snapshot) || !std::filesystem::exists(golden + "/code.ids")) {
@@ -803,7 +966,7 @@ int main(int argc, char** argv) {
   }
   std::printf("inkling2_pool_test OK (%s cache%s)\n", kv8 ? "int8" : "bf16", int8_pass ? ", the int8 prompt pass" : "");
   // R1-R3: each request's 24 greedy steps after its prompt
-  if (!runs_sections(*e, windows(agentic), chunk,
+  if (!runs_sections(*e, windows(agentic), agentic, chunk,
                      [](Engine& en, uint32_t next) {
                        std::vector<uint32_t> out;
                        for (uint32_t i = 0; i < 24; ++i) out.push_back(next = en.append(next));

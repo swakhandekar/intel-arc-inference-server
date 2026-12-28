@@ -19,9 +19,14 @@
 // 0, 2,047 / 2,048, 8,191 / 8,192 (the ring's wrap inside a list or chunk) and 1,000,000, several requests' rows
 // (per-row position and slot words), and lists with fewer active rows than the build holds.
 //
+// A global layer's muse_attn_prep runs flat and on the KV pool (page_map: pages in shuffled order, slots' pages
+// interleaved, the 16th slot at 1,048,576 positions each), in builds of 128 and of 256 registers a thread; every build
+// is held to the recipe, and to the shipped flat build's bytes.
+//
 //   muse_rows_exact_test [step|prompt]    (default: both)
 #include <array>
 #include <map>
+#include <memory>
 
 #include "check.h"
 #include "kernels/muse_kref.h"
@@ -447,9 +452,16 @@ struct PrepRow {
   uint32_t pos = 0, slot = 0;
   bool active = true;
 };
-// The recipe rounds the linear's output once (rf of `part`), then each head as muse_ref.py's attn does.
-void attn_prep(Dev& dev, l0::Module& mod, const Widths& W, bool sliding, bool part_bf16, const char* entry,
-               const std::vector<PrepRow>& list, uint32_t kv_stride, Rope* rope, Tally& t, const std::string& tag) {
+// A kernel's builds (global_builds; a sliding layer's one).
+struct Mod {
+  Build build;
+  std::unique_ptr<l0::Module> mod;
+};
+// The recipe rounds the linear's output once (rf of `part`), then each head as muse_ref.py's attn does. `first`: on the
+// pool, the page table's slot of the list's slot 0.
+void attn_prep(Dev& dev, std::vector<Mod>& mods, const Widths& W, bool sliding, bool part_bf16, const char* entry,
+               const std::vector<PrepRow>& list, uint32_t kv_stride, Rope* rope, Tally& t, const std::string& list_tag,
+               uint32_t first = 0) {
   const uint32_t rows = uint32_t(list.size()), QN = W.qn(), KVN = W.kvn(), N = W.qkvg();
   const bool sl_entry = std::string(entry) == "muse_attn_prep_sl";
   uint32_t n_act = 0, slots = 1;
@@ -476,126 +488,165 @@ void attn_prep(Dev& dev, l0::Module& mod, const Widths& W, bool sliding, bool pa
       const std::vector<float> x = head_of(c, is_v, !part_bf16);
       std::copy(x.begin(), x.end(), part.begin() + size_t(m) * N + size_t(w) * kHd);
     }
-  // the cache: a sliding layer's ring bf16 [slot][RING][KV][128]; a global layer's packed rows by position
-  uint32_t cache_rows = slots * kRing;
-  if (!sliding) {
-    cache_rows = 0;
-    for (const PrepRow& r : list) cache_rows = std::max(cache_rows, r.slot * kv_stride + r.pos + 2);
-  }
-  const bool check_rest = sliding || cache_rows <= 20000;   // a 1,000,000-row cache is not read back whole
-  const size_t k_bytes = sliding ? size_t(cache_rows) * KVN * 2 : size_t(cache_rows) * W.kvh * 16 * 4;
-  const size_t so_bytes = size_t(cache_rows) * W.kvh * 8 * 4;
-  void* d_k = check_rest ? dev.filled(k_bytes, kFill) : dev.alloc(k_bytes);
-  void* d_v = check_rest ? dev.filled(k_bytes, kFill) : dev.alloc(k_bytes);
-  void* d_so = sliding ? nullptr : (check_rest ? dev.filled(so_bytes, kFill) : dev.alloc(so_bytes));
-  void* d_q = dev.filled(size_t(rows) * QN * 2, kFill);
-  void* d_g = dev.filled(size_t(rows) * QN * 2, kFill);
+  void* d_ctrl = dev.up(ctrl);
+  void* d_part = part_bf16 ? dev.up(narrow(part)) : dev.up(part);
   if (sliding)
     for (const PrepRow& r : list) rope->row(r.pos);
-  l0::Kernel k = mod.kernel(entry);
-  k.group_size(128);
-  k.arg_ptr(0, dev.up(ctrl));
-  uint32_t a = 1;
-  if (part_bf16)
-    k.arg_ptr(a++, dev.up(narrow(part)));
-  else
-    k.arg_ptr(a++, dev.up(part));
-  if (!sl_entry) k.arg(a++, uint32_t(1));
-  k.arg_ptr(a++, sliding ? rope->ptr : d_so);
-  k.arg_ptr(a++, d_q);
-  k.arg_ptr(a++, d_k);
-  k.arg_ptr(a++, d_v);
-  k.arg_ptr(a++, d_g);
-  const uint32_t heads_all = 2 * W.qh + 2 * W.kvh;
-  dev.run(k, sl_entry ? (heads_all + 3) / 4 : heads_all, rows);
-
-  const auto gq = dev.down<uint16_t>(d_q, size_t(rows) * QN);
-  const auto gg = dev.down<uint16_t>(d_g, size_t(rows) * QN);
-  // a cache row as bf16 [KV][128]: the ring's row, or the packed row through the layout muse_attn_prep documents
-  // (codes u32 [row][KV][16], eight 4-bit codes a word in dim order; {scale, offset} fp16 pairs u32 [row][KV][8], four
-  // K groups - dims 16 j .. 16 j + 15 and 64 + 16 j .. - then four V groups of 32 dims): bf16((c + o) * s)
-  auto cache_row = [&](void* d_c, size_t row, bool is_k) {
-    if (sliding) return dev.down<uint16_t>(static_cast<char*>(d_c) + row * KVN * 2, KVN);
-    const auto c = dev.down<uint32_t>(static_cast<char*>(d_c) + row * W.kvh * 16 * 4, W.kvh * 16);
-    const auto so = dev.down<uint32_t>(static_cast<char*>(d_so) + row * W.kvh * 8 * 4, W.kvh * 8);
-    std::vector<uint16_t> out(KVN);
-    for (uint32_t j = 0; j < W.kvh; ++j)
-      for (uint32_t d = 0; d < kHd; ++d) {
-        const uint32_t grp = is_k ? (d % 64) / 16 : 4 + d / 32;
-        const uint32_t w = so[j * 8 + grp];
-        const float s = f16_to_f32(uint16_t(w & 0xFFFFu)), o = f16_to_f32(uint16_t(w >> 16));
-        const uint32_t code = (c[j * 16 + d / 8] >> ((d % 8) * 4)) & 0xFu;
-        out[j * kHd + d] = f32_to_bf16((float(code) + o) * s);
-      }
-    return out;
-  };
-  std::vector<size_t> written;
-  for (uint32_t m = 0; m < rows; ++m) {
-    const PrepRow& r = list[m];
-    const std::string what = tag + " " + entry + " pos " + std::to_string(r.pos) + " row " + std::to_string(m);
-    if (!r.active) {
-      // a row past the list's active count: nothing is stored for it
-      exact(t, slice(gq, size_t(m) * QN, QN), std::vector<uint16_t>(QN, 0xA5A5), what + " q (inactive)");
-      exact(t, slice(gg, size_t(m) * QN, QN), std::vector<uint16_t>(QN, 0xA5A5), what + " gate (inactive)");
-      continue;
-    }
-    const size_t crow = sliding ? size_t(r.slot) * kRing + (r.pos & (kRing - 1)) : size_t(r.slot) * kv_stride + r.pos;
-    written.push_back(crow);
-    const float* cs = sliding ? rope->row(r.pos) : nullptr;
-    const std::vector<uint16_t> gk = cache_row(d_k, crow, true), gv = cache_row(d_v, crow, false);
-    for (uint32_t w = 0; w < W.qh + W.kvh; ++w) {
-      const bool is_q = w < W.qh;
-      std::vector<float> x(kHd);
-      for (uint32_t d = 0; d < kHd; ++d) x[d] = rf(part[size_t(m) * N + size_t(w) * kHd + d]);
-      // a 4-bit group's zero has no sign to keep (min and max of +0 and -0): compared as one value
-      const bool unsign = !is_q && !sliding;
-      const std::vector<uint16_t> got = is_q ? slice(gq, (size_t(m) * W.qh + w) * kHd, kHd)
-                                             : unsigned_zero(slice(gk, size_t(w - W.qh) * kHd, kHd), unsign);
-      some_r(t, rstd_window(sum_sq(x), kHd, kRmsEps), got,
-             [&](float rr) {
-               std::vector<float> y(kHd);
-               for (uint32_t d = 0; d < kHd; ++d) {
-                 y[d] = rf(x[d] * rr);
-                 if (is_q) y[d] = rf(y[d] * kQkScale);
-               }
-               if (cs) y = rope_apply(y, cs);
-               std::vector<uint16_t> out = narrow(y);
-               if (!is_q && !sliding) {
-                 std::vector<uint16_t> qd(kHd);
-                 common::kv_fq4_qdq_k(out.data(), kHd, qd.data());
-                 out = unsigned_zero(qd, true);
-               }
-               return out;
-             },
-             what + (is_q ? " q head " : " k head ") + std::to_string(is_q ? w : w - W.qh));
-    }
-    std::vector<uint16_t> wv(KVN), wg(QN);
-    for (uint32_t j = 0; j < W.kvh; ++j) {
-      std::vector<uint16_t> v(kHd), qd(kHd);
-      for (uint32_t d = 0; d < kHd; ++d)
-        v[d] = f32_to_bf16(part[size_t(m) * N + size_t(W.qh + W.kvh + j) * kHd + d]);
-      if (!sliding) {
-        common::kv_fq4_qdq_v(v.data(), kHd, qd.data());
-        v = qd;
-      }
-      std::copy(v.begin(), v.end(), wv.begin() + j * kHd);
-    }
-    for (uint32_t n = 0; n < QN; ++n) wg[n] = f32_to_bf16(part[size_t(m) * N + QN + 2 * KVN + n]);
-    exact(t, unsigned_zero(gv, !sliding), unsigned_zero(wv, !sliding), what + " v");
-    exact(t, slice(gg, size_t(m) * QN, QN), wg, what + " gate");
+  PageMap pm;
+  void *d_ctrl_pool = nullptr, *d_pages = nullptr;
+  if (!sliding) {
+    std::map<uint32_t, uint32_t> last;
+    for (const PrepRow& r : list) last[r.slot] = std::max(last[r.slot], r.pos);
+    CHECK(kv_stride % kPage == 0);
+    pm = page_map(rng, last, first, kv_stride ? kv_stride / kPage : last[0] / kPage + 1);
+    if (kv_stride)
+      for (uint32_t m = 0; m < rows; ++m) ctrl[kCtrlRowSlot + m] += first;
+    d_ctrl_pool = dev.up(ctrl);
+    d_pages = dev.up(pm.table);
   }
-  if (check_rest) {
-    // every cache row no active row of the list owns is as it was
-    const size_t row_b = sliding ? size_t(KVN) * 2 : size_t(W.kvh) * 16 * 4;
-    const auto ak = dev.down<uint8_t>(d_k, k_bytes), av = dev.down<uint8_t>(d_v, k_bytes);
-    std::vector<uint8_t> mine(cache_rows, 0);
-    for (size_t r : written) mine[r] = 1;
-    size_t bad = 0;
-    for (size_t r = 0; r < cache_rows; ++r) {
-      if (mine[r]) continue;
-      for (size_t i = r * row_b; i < (r + 1) * row_b; ++i) bad += (ak[i] != kFill) + (av[i] != kFill);
+  std::vector<uint32_t> bytes0;   // the first build's
+  for (Mod& b : mods) {
+    const bool paged = b.build.paged;
+    const std::string tag = list_tag + b.build.sfx;
+    // the cache: a sliding layer's ring bf16 [slot][RING][KV][128]; a global layer's packed rows by position
+    uint32_t cache_rows = slots * kRing;
+    if (paged) {
+      cache_rows = pm.pages * kPage;
+    } else if (!sliding) {
+      cache_rows = 0;
+      for (const PrepRow& r : list) cache_rows = std::max(cache_rows, r.slot * kv_stride + r.pos + 2);
     }
-    t.fail(tag + " " + entry + " (cache rows of other positions written)", bad, k_bytes * 2);
+    const bool check_rest = sliding || cache_rows <= 20000;   // a 1,000,000-row cache is not read back whole
+    const size_t k_bytes = sliding ? size_t(cache_rows) * KVN * 2 : size_t(cache_rows) * W.kvh * 16 * 4;
+    const size_t so_bytes = size_t(cache_rows) * W.kvh * 8 * 4;
+    void* d_k = check_rest ? dev.filled(k_bytes, kFill) : dev.alloc(k_bytes);
+    void* d_v = check_rest ? dev.filled(k_bytes, kFill) : dev.alloc(k_bytes);
+    void* d_so = sliding ? nullptr : (check_rest ? dev.filled(so_bytes, kFill) : dev.alloc(so_bytes));
+    void* d_q = dev.filled(size_t(rows) * QN * 2, kFill);
+    void* d_g = dev.filled(size_t(rows) * QN * 2, kFill);
+    l0::Kernel k = b.mod->kernel(entry);
+    k.group_size(128);
+    k.arg_ptr(0, paged ? d_ctrl_pool : d_ctrl);
+    uint32_t a = 1;
+    k.arg_ptr(a++, d_part);
+    if (!sl_entry) k.arg(a++, uint32_t(1));
+    k.arg_ptr(a++, sliding ? rope->ptr : d_so);
+    k.arg_ptr(a++, d_q);
+    k.arg_ptr(a++, d_k);
+    k.arg_ptr(a++, d_v);
+    k.arg_ptr(a++, d_g);
+    if (paged) k.arg_ptr(a++, d_pages);
+    const uint32_t heads_all = 2 * W.qh + 2 * W.kvh;
+    dev.run(k, sl_entry ? (heads_all + 3) / 4 : heads_all, rows);
+
+    const auto gq = dev.down<uint16_t>(d_q, size_t(rows) * QN);
+    const auto gg = dev.down<uint16_t>(d_g, size_t(rows) * QN);
+    // a cache row as bf16 [KV][128]: the ring's row, or the packed row through the layout muse_attn_prep documents
+    // (codes u32 [row][KV][16], eight 4-bit codes a word in dim order; {scale, offset} fp16 pairs u32 [row][KV][8],
+    // four K groups - dims 16 j .. 16 j + 15 and 64 + 16 j .. - then four V groups of 32 dims): bf16((c + o) * s)
+    auto cache_row = [&](void* d_c, size_t row, bool is_k) {
+      if (sliding) return dev.down<uint16_t>(static_cast<char*>(d_c) + row * KVN * 2, KVN);
+      const auto c = dev.down<uint32_t>(static_cast<char*>(d_c) + row * W.kvh * 16 * 4, W.kvh * 16);
+      const auto so = dev.down<uint32_t>(static_cast<char*>(d_so) + row * W.kvh * 8 * 4, W.kvh * 8);
+      std::vector<uint16_t> out(KVN);
+      for (uint32_t j = 0; j < W.kvh; ++j)
+        for (uint32_t d = 0; d < kHd; ++d) {
+          const uint32_t grp = is_k ? (d % 64) / 16 : 4 + d / 32;
+          const uint32_t w = so[j * 8 + grp];
+          const float s = f16_to_f32(uint16_t(w & 0xFFFFu)), o = f16_to_f32(uint16_t(w >> 16));
+          const uint32_t code = (c[j * 16 + d / 8] >> ((d % 8) * 4)) & 0xFu;
+          out[j * kHd + d] = f32_to_bf16((float(code) + o) * s);
+        }
+      return out;
+    };
+    std::vector<size_t> written;
+    std::vector<uint32_t> bytes;   // a global layer's outputs as written: q, the gate, each active row's cache words
+    if (!sliding) {
+      bytes = dev.down<uint32_t>(d_q, size_t(rows) * QN / 2);
+      const auto g = dev.down<uint32_t>(d_g, size_t(rows) * QN / 2);
+      bytes.insert(bytes.end(), g.begin(), g.end());
+    }
+    for (uint32_t m = 0; m < rows; ++m) {
+      const PrepRow& r = list[m];
+      const std::string what = tag + " " + entry + " pos " + std::to_string(r.pos) + " row " + std::to_string(m);
+      if (!r.active) {
+        // a row past the list's active count: nothing is stored for it
+        exact(t, slice(gq, size_t(m) * QN, QN), std::vector<uint16_t>(QN, 0xA5A5), what + " q (inactive)");
+        exact(t, slice(gg, size_t(m) * QN, QN), std::vector<uint16_t>(QN, 0xA5A5), what + " gate (inactive)");
+        continue;
+      }
+      const size_t crow = sliding ? size_t(r.slot) * kRing + (r.pos & (kRing - 1))
+                          : paged ? pm.row(r.slot, r.pos)
+                                  : size_t(r.slot) * kv_stride + r.pos;
+      written.push_back(crow);
+      if (!sliding)
+        for (const auto& [d_c, words] :
+             {std::pair{d_k, W.kvh * 16}, std::pair{d_v, W.kvh * 16}, std::pair{d_so, W.kvh * 8}}) {
+          const auto w = dev.down<uint32_t>(static_cast<char*>(d_c) + crow * words * 4, words);
+          bytes.insert(bytes.end(), w.begin(), w.end());
+        }
+      const float* cs = sliding ? rope->row(r.pos) : nullptr;
+      const std::vector<uint16_t> gk = cache_row(d_k, crow, true), gv = cache_row(d_v, crow, false);
+      for (uint32_t w = 0; w < W.qh + W.kvh; ++w) {
+        const bool is_q = w < W.qh;
+        std::vector<float> x(kHd);
+        for (uint32_t d = 0; d < kHd; ++d) x[d] = rf(part[size_t(m) * N + size_t(w) * kHd + d]);
+        // a 4-bit group's zero has no sign to keep (min and max of +0 and -0): compared as one value
+        const bool unsign = !is_q && !sliding;
+        const std::vector<uint16_t> got = is_q ? slice(gq, (size_t(m) * W.qh + w) * kHd, kHd)
+                                               : unsigned_zero(slice(gk, size_t(w - W.qh) * kHd, kHd), unsign);
+        some_r(t, rstd_window(sum_sq(x), kHd, kRmsEps), got,
+               [&](float rr) {
+                 std::vector<float> y(kHd);
+                 for (uint32_t d = 0; d < kHd; ++d) {
+                   y[d] = rf(x[d] * rr);
+                   if (is_q) y[d] = rf(y[d] * kQkScale);
+                 }
+                 if (cs) y = rope_apply(y, cs);
+                 std::vector<uint16_t> out = narrow(y);
+                 if (!is_q && !sliding) {
+                   std::vector<uint16_t> qd(kHd);
+                   common::kv_fq4_qdq_k(out.data(), kHd, qd.data());
+                   out = unsigned_zero(qd, true);
+                 }
+                 return out;
+               },
+               what + (is_q ? " q head " : " k head ") + std::to_string(is_q ? w : w - W.qh));
+      }
+      std::vector<uint16_t> wv(KVN), wg(QN);
+      for (uint32_t j = 0; j < W.kvh; ++j) {
+        std::vector<uint16_t> v(kHd), qd(kHd);
+        for (uint32_t d = 0; d < kHd; ++d)
+          v[d] = f32_to_bf16(part[size_t(m) * N + size_t(W.qh + W.kvh + j) * kHd + d]);
+        if (!sliding) {
+          common::kv_fq4_qdq_v(v.data(), kHd, qd.data());
+          v = qd;
+        }
+        std::copy(v.begin(), v.end(), wv.begin() + j * kHd);
+      }
+      for (uint32_t n = 0; n < QN; ++n) wg[n] = f32_to_bf16(part[size_t(m) * N + QN + 2 * KVN + n]);
+      exact(t, unsigned_zero(gv, !sliding), unsigned_zero(wv, !sliding), what + " v");
+      exact(t, slice(gg, size_t(m) * QN, QN), wg, what + " gate");
+    }
+    if (!sliding) {
+      if (bytes0.empty())
+        bytes0 = std::move(bytes);
+      else
+        same(t, bytes, bytes0, tag + " " + entry + " against the flat build");
+    }
+    if (check_rest) {
+      // every cache row no active row of the list owns is as it was
+      const size_t row_b = sliding ? size_t(KVN) * 2 : size_t(W.kvh) * 16 * 4;
+      const auto ak = dev.down<uint8_t>(d_k, k_bytes), av = dev.down<uint8_t>(d_v, k_bytes);
+      std::vector<uint8_t> mine(cache_rows, 0);
+      for (size_t r : written) mine[r] = 1;
+      size_t bad = 0;
+      for (size_t r = 0; r < cache_rows; ++r) {
+        if (mine[r]) continue;
+        for (size_t i = r * row_b; i < (r + 1) * row_b; ++i) bad += (ak[i] != kFill) + (av[i] != kFill);
+      }
+      t.fail(tag + " " + entry + " (cache rows of other positions written)", bad, k_bytes * 2);
+    }
   }
   dev.release();
 }
@@ -1121,6 +1172,12 @@ std::vector<std::vector<PrepRow>> lists_of(uint32_t M, bool with_million) {
   return out;
 }
 
+std::vector<Mod> mods_of(Dev& dev, const std::string& name, const std::vector<Build>& builds) {
+  std::vector<Mod> v;
+  for (const Build& b : builds) v.push_back({b, std::make_unique<l0::Module>(dev.ctx, kernels::path(name + b.sfx))});
+  return v;
+}
+
 void step_tests(Dev& dev, Tally& t) {
   Rope rope(dev, 1000000 + 16);
   for (const Widths* W : {&kOne, &kTwo}) {
@@ -1128,12 +1185,13 @@ void step_tests(Dev& dev, Tally& t) {
       const std::string ms = std::to_string(M);
       const std::string tag = std::string(W == &kOne ? "one card" : "card of two") + ", " + ms + " rows:";
       l0::Module sl(dev.ctx, kernels::path("muse_prep_M" + ms + "_W2048_R8192" + W->sfx));
-      l0::Module gl(dev.ctx, kernels::path("muse_prep_M" + ms + "_W0" + W->sfx));
+      std::vector<Mod> sl1 = mods_of(dev, "muse_prep_M" + ms + "_W2048_R8192" + W->sfx, {{"", false}});
+      std::vector<Mod> gl = mods_of(dev, "muse_prep_M" + ms + "_W0" + W->sfx, global_builds("_G256"));
       embed(dev, sl, M, t, tag);
       dev.release();
       norm_q(dev, sl, M, false, t, tag);
       for (const auto& l : lists_of(M, true))
-        attn_prep(dev, sl, *W, true, false, "muse_attn_prep", l, 0, &rope, t, tag);
+        attn_prep(dev, sl1, *W, true, false, "muse_attn_prep", l, 0, &rope, t, tag);
       for (const auto& l : lists_of(M, M == 1 || M == 16))
         attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 0, nullptr, t, tag);
       // several requests: every row its own position and slot, three slots
@@ -1141,14 +1199,22 @@ void step_tests(Dev& dev, Tally& t) {
         const uint32_t base[3] = {5, 8190, 2047};
         std::vector<PrepRow> l(M);
         for (uint32_t m = 0; m < M; ++m) l[m] = {base[m % 3] + m, m % 3, true};
-        attn_prep(dev, sl, *W, true, false, "muse_attn_prep", l, 9000, &rope, t, tag + " 3 requests,");
-        attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 9000, nullptr, t, tag + " 3 requests,");
+        attn_prep(dev, sl1, *W, true, false, "muse_attn_prep", l, 10240, &rope, t, tag + " 3 requests,");
+        attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 10240, nullptr, t, tag + " 3 requests,");
+      }
+      // the 16th request's last positions of 1,048,576, the 15th's rows across its first page's edge beside them
+      if (M == 1 || M == 16) {
+        std::vector<PrepRow> l(M);
+        for (uint32_t m = 0; m < M; ++m)
+          l[m] = m < M / 2 ? PrepRow{2044 + m, 0, true} : PrepRow{1048576 - M + m, 1, true};
+        attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 1048576, nullptr, t, tag + " requests 15 and 16,",
+                  14);
       }
       // fewer active rows than the build holds
       if (M > 1) {
         std::vector<PrepRow> l(M);
         for (uint32_t m = 0; m < M; ++m) l[m] = {8190 + m, 0, m + 1 < M};
-        attn_prep(dev, sl, *W, true, false, "muse_attn_prep", l, 0, &rope, t, tag + " one row idle,");
+        attn_prep(dev, sl1, *W, true, false, "muse_attn_prep", l, 0, &rope, t, tag + " one row idle,");
         attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 0, nullptr, t, tag + " one row idle,");
       }
       post_step(dev, sl, M, t, tag);
@@ -1165,7 +1231,9 @@ void prompt_tests(Dev& dev, Tally& t) {
   for (const Widths* W : {&kOne, &kTwo}) {
     const std::string who = W == &kOne ? "one card" : "card of two";
     l0::Module sl(dev.ctx, kernels::path(std::string("muse_prep_M4096_W2048_R8192") + W->sfx));
-    l0::Module gl(dev.ctx, kernels::path(std::string("muse_prep_M4096_W0") + W->sfx));
+    std::vector<Mod> sl1 = mods_of(dev, std::string("muse_prep_M4096_W2048_R8192") + W->sfx, {{"", false}});
+    std::vector<Mod> i81 = mods_of(dev, std::string("muse_prep_M4096_I8") + W->sfx, {{"", false}});
+    std::vector<Mod> gl = mods_of(dev, std::string("muse_prep_M4096_W0") + W->sfx, global_builds("_G256"));
     l0::Module i8(dev.ctx, kernels::path(std::string("muse_prep_M4096_I8") + W->sfx));
     const Tables T = tables(dev, sl, t, who + ", prompt pass:");
     for (const uint32_t C : {1u, 15u, 16u, 17u, 63u, 64u, 65u, 320u, 321u, 4096u}) {
@@ -1178,14 +1246,18 @@ void prompt_tests(Dev& dev, Tally& t) {
       std::vector<PrepRow> l(C);
       const uint32_t p0 = C == 1 ? 8192 : 8192 - C / 2;
       for (uint32_t m = 0; m < C; ++m) l[m].pos = p0 + m;
-      attn_prep(dev, sl, *W, true, true, "muse_attn_prep", l, 0, &rope, t, tag + " l0");
-      attn_prep(dev, i8, *W, true, true, "muse_attn_prep_sl", l, 0, &rope, t, tag + " l0-int8");
+      attn_prep(dev, sl1, *W, true, true, "muse_attn_prep", l, 0, &rope, t, tag + " l0");
+      attn_prep(dev, i81, *W, true, true, "muse_attn_prep_sl", l, 0, &rope, t, tag + " l0-int8");
       attn_prep(dev, gl, *W, false, true, "muse_attn_prep", l, 0, nullptr, t, tag);
+      if (C == 4096) {   // from the middle of a page into a third one
+        for (uint32_t m = 0; m < C; ++m) l[m].pos = 3000 + m;
+        attn_prep(dev, gl, *W, false, true, "muse_attn_prep", l, 0, nullptr, t, tag);
+      }
       if (C == 1 || C == 17) {
         for (const uint32_t p : {0u, 2047u}) {
           for (uint32_t m = 0; m < C; ++m) l[m].pos = p + m;
-          attn_prep(dev, sl, *W, true, true, "muse_attn_prep", l, 0, &rope, t, tag + " l0");
-          attn_prep(dev, i8, *W, true, true, "muse_attn_prep_sl", l, 0, &rope, t, tag + " l0-int8");
+          attn_prep(dev, sl1, *W, true, true, "muse_attn_prep", l, 0, &rope, t, tag + " l0");
+          attn_prep(dev, i81, *W, true, true, "muse_attn_prep_sl", l, 0, &rope, t, tag + " l0-int8");
           attn_prep(dev, gl, *W, false, true, "muse_attn_prep", l, 0, nullptr, t, tag);
         }
       }

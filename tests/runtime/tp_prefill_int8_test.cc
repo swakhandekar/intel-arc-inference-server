@@ -3,7 +3,10 @@
 // row has the same context. Each differing id must pass the f32 judge or its
 // documented near-miss bar (docs/14-golden-gate.md, spec_judge.h). B70_KV_CACHE=int8 (tp_prefill_int8_kv8_test, the
 // form l0-int8 runs in): a prompt's last kTail ids go as a second prefill, a follow-up turn's tail - two short chunks
-// deep in the cache (128 + 32 rows: the widened and the in-place split reads, own rows).
+// deep in the cache (128 + 32 rows: the widened and the in-place split reads).
+// Without a judge the first differing id is printed with how far the reference's id lies below the engine's own top.
+// argv[2]: --one-card (the one-card int8 pass instead); --by-rows (without TpOptions::deterministic: each decode list in
+// its fastest form, to tell whether a difference comes from the one form b70-serve runs).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -29,8 +32,10 @@ struct Case {
   std::vector<uint32_t> prompt, ref;
 };
 
-template <class E, class Pending>
-int gate(E& e, const std::vector<Case>& cases, const Pending& pending, const char* label, bool tail) {
+// `row_of()`: the logits row that decided the pending id, or null.
+template <class E, class Pending, class RowOf>
+int gate(E& e, const std::vector<Case>& cases, const Pending& pending, const RowOf& row_of, const char* label,
+         bool tail) {
   const golden::ForcedJudge fj;
   bool ok = true;
   std::vector<std::string> awaiting;
@@ -45,8 +50,19 @@ int gate(E& e, const std::vector<Case>& cases, const Pending& pending, const cha
     }
     CHECK_EQ(e.pos(), uint32_t(c.prompt.size()));
     std::vector<uint32_t> got;
+    std::string parts;   // the first differing id and its gap in the engine's own row
     for (uint32_t i = 0; i < kGen; ++i) {
       got.push_back(pending());
+      if (got[i] != c.ref[i] && parts.empty()) {
+        parts = "id " + std::to_string(i) + " is " + std::to_string(got[i]) + ", the reference's " +
+                std::to_string(c.ref[i]);
+        if (const float* row = i == 0 ? nullptr : row_of()) {
+          const golden::JudgedRow jr = golden::judge_row(row, model::Qwen35::kVocab, model::Qwen35::kVocabUsed);
+          char gap[64];
+          std::snprintf(gap, sizeof gap, " %.2f ulp below it", (double(row[jr.top]) - row[c.ref[i]]) / jr.ulp);
+          parts += gap;
+        }
+      }
       e.ingest({c.ref[i]});
     }
     if (first.empty()) first = got;
@@ -57,13 +73,17 @@ int gate(E& e, const std::vector<Case>& cases, const Pending& pending, const cha
     const std::string key = golden::ForcedJudge::key("tp_prefill_int8_" + c.name, c.prompt, c.ref);
     fj.dump(key, c.prompt, c.ref);
     const auto judge = fj.open(key, kGen, model::Qwen35::kVocab);
+    const size_t end = golden::turn_end(c.ref.data(), kGen);   // graded to the end of turn (golden_common.h)
+    if (!judge && std::equal(got.begin(), got.begin() + long(end), c.ref.begin())) {
+      std::printf("%s: identical ids to the end of turn (id %zu); past it %s\n", c.name.c_str(), end - 1, parts.c_str());
+      continue;
+    }
     if (!judge) {
-      std::printf("%s: awaiting f32 reference (%s)\n", c.name.c_str(), key.c_str());
+      std::printf("%s: %s; awaiting f32 reference (%s)\n", c.name.c_str(), parts.c_str(), key.c_str());
       awaiting.push_back(key);
       continue;
     }
     const float* rows = judge->f32("logits", size_t(kGen + 1) * model::Qwen35::kVocab);
-    const size_t end = golden::turn_end(c.ref.data(), kGen);   // graded to the end of turn (golden_common.h)
     for (uint32_t i = 0; i < kGen; ++i) {
       if (got[i] == c.ref[i]) continue;
       const float* row = rows + size_t(i) * model::Qwen35::kVocab;
@@ -143,11 +163,13 @@ int main(int argc, char** argv) {
     runtime::Engine e(d0, loader::load(d0, ckpt, kMaxLen, false, kHead), kMaxLen, false, kv);
     e.set_prefill_backend(runtime::PrefillBackend::L0Int8);
     e.prepare_prefill();
-    return gate(e, cases, [&] { return e.control()->cur_token[0]; }, "one_card_int8_diagnostic", tail);
+    return gate(e, cases, [&] { return e.control()->cur_token[0]; }, [] { return static_cast<const float*>(nullptr); },
+                "one_card_int8_diagnostic", tail);
   }
   runtime::TpEngine e(d0, d1,
       {loader::load_tp(d0, ckpt, {0, runtime::kTpDefaultCrossing}, kMaxLen, kHead),
-       loader::load_tp(d1, ckpt, {1, runtime::kTpDefaultCrossing}, kMaxLen, kHead)}, kMaxLen, {}, kv);
+       loader::load_tp(d1, ckpt, {1, runtime::kTpDefaultCrossing}, kMaxLen, kHead)}, kMaxLen,
+      runtime::TpOptions{.deterministic = argc <= 2 || std::string(argv[2]) != "--by-rows"}, kv);
   e.set_prefill_backend(runtime::PrefillBackend::L0Int8);
   // every linear's int8 slabs held for the session (the CLI holds as many as the plan leaves room for): the walk reads
   // them in place of its requant, the ids as main's
@@ -176,5 +198,9 @@ int main(int argc, char** argv) {
     CHECK_EQ(e.control(0).cur_token[0], e.control(1).cur_token[0]);
     CHECK_EQ(e.control(0).pos, e.control(1).pos);
     return e.pending();
+  }, [&]() -> const float* {
+    float* row = e.host_rows(model::Qwen35::kVocab);
+    e.read_logits_into(row);
+    return row;
   }, kv == runtime::KvCache::Int8 ? "tp_prefill_int8_kv8_test" : "tp_prefill_int8_test", tail);
 }

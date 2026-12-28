@@ -53,13 +53,19 @@ struct Qwen4ExpTpEngine::Card {
         state(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).state),
         state_host(c, l0::MemKind::Host, tp_card_sizes(one, mtp, false).state),
         ctl_in(l0::CmdList::regular(c)),
-        ctl_out(l0::CmdList::regular(c)) {
+        ctl_out(l0::CmdList::regular(c)),
+        held_in(l0::CmdList::regular(c)),
+        held_out(l0::CmdList::regular(c)) {
     // every list runs between these two: the host's Control in, then the device's Control and crossing state out
     ctl_in.copy(buffers.control.ptr(), ctl_host.ptr(), sizeof(Control));
     ctl_in.close();
     ctl_out.copy(ctl_host.ptr(), buffers.control.ptr(), sizeof(Control));
     ctl_out.copy(state_host.ptr(), state.ptr(), state.size());
     ctl_out.close();
+    held_in.copy(buffers.control.ptr(), ctl_host.ptr(), sizeof(Control));
+    held_in.close();
+    held_out.copy(ctl_host.ptr(), buffers.control.ptr(), sizeof(Control));
+    held_out.close();
     if (mtp) {
       const TpCardSizes s = tp_card_sizes(one, mtp, false, rows);
       land_ow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_ow, 4096);
@@ -87,6 +93,9 @@ struct Qwen4ExpTpEngine::Card {
   l0::Mem land_o, land_m, ctr_so, ctr_fo, ctr_sm, ctr_fm, slots, state;
   [[=gs::Outside("host memory: the crossing state words as the last list left them")]] l0::Mem state_host;
   l0::CmdList ctl_in, ctl_out;   // the two copies run() puts around a list
+  // the Control's two copies around the draft submitted behind a verify, whose own submission holds the two above
+  l0::CmdList held_in, held_out;
+  std::optional<l0::Fence> held_fence;   // a row card's: that draft's submission
   // the wide-form lists' crossings (mtp: the head or the drafter)
   std::unique_ptr<l0::Mem> land_ow, land_mw, ctr_sow, ctr_fow, ctr_smw, ctr_fmw;
   std::unique_ptr<l0::Mem> rot_box;   // an int3 layer's SwiGLU rotation mailbox (Q4TpBinding::rot_box)
@@ -106,6 +115,7 @@ struct Qwen4ExpTpEngine::Card {
   std::unique_ptr<TopLogits> top;      // read_top_logits_into's kernels (make_top, at load)
   // the verify rows' candidate reads, asynchronous: both cards' started before either is waited on
   std::optional<l0::CmdList> top_list;
+  StepTopLogits step_top;   // a row card's: Qwen4ExpTpEngine::rows_top
   // the candidate kernels for logits rows of `n` built and launched once on each list they run on (TopLogits::warm)
   void make_top(const std::string& variant, uint32_t n) {
     top = std::make_unique<TopLogits>(ctx, variant, n);

@@ -7,12 +7,17 @@
 // (round_verify) and what is a deferred commit (RoundCommit), l0::Queue and l0::Fence say when lists are submitted and
 // waited for. All of them go through `round_parts`, a pointer of the calling thread: null (the default) is one test
 // and no clock read. A round belongs to one thread at a time; a card's own thread takes it over with RoundTimed.
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <format>
+#include <print>
+#include <span>
 #include <string>
+#include <string_view>
 
 namespace common {
 
@@ -61,13 +66,30 @@ class RoundParts {
         "{:.3f} round {:.2f} ms {:d} requests | grants {:.2f} prompt {:.2f} choose {:.2f} | "
         "draft {:d} waits: build {:.2f} submit {:.2f} wait {:.2f} read {:.2f} | "
         "verify {:d} waits: build {:.2f} submit {:.2f} rows {:.2f} wait {:.2f} read {:.2f} | "
-        "accept {:.2f} commit {:.2f} streams {:.2f} ends {:.2f} rest {:.2f}",
+        "accept {:.2f} commit {:.2f} streams {:.2f} ends {:.2f} rest {:.2f} | "
+        "drafts {:d} checked {:d} kept {:d} most {:d} planned {:d} trees {:d}",
         std::chrono::duration<double>(start_.time_since_epoch()).count(), total_ms(), requests, ms(Grants), ms(Prompt),
         ms(Choose), waits_[0], ms(DraftBuild), ms(DraftSubmit), ms(DraftWait), ms(DraftRead), waits_[1],
         ms(VerifyBuild), ms(VerifySubmit), ms(VerifyRows), ms(VerifyWait), ms(VerifyRead), ms(Accept), ms(Commit),
-        ms(Streams), ms(Ends), ms(Rest));
+        ms(Streams), ms(Ends), ms(Rest), drafts_[0], drafts_[1], drafts_[2], drafts_[3],
+        planned_[0], planned_[1]);
     clear(now);
     return s;
+  }
+
+  // A request's drafts in the round: dealt to it, checked (after the cut) and kept; the line has their sums and the most
+  // one request had checked - with the requests what names the step's lists.
+  void drafts(uint32_t dealt, uint32_t checked, uint32_t kept) {
+    drafts_[0] += dealt;
+    drafts_[1] += checked;
+    drafts_[2] += kept;
+    drafts_[3] = std::max(drafts_[3], checked);
+  }
+
+  // The rows of the verify a round's planner chose, pending ids and drafts, and whether they are a list of draft trees.
+  void planned(uint32_t rows, bool trees) {
+    planned_[0] += rows;
+    planned_[1] += trees;
   }
 
   bool on() const { return on_; }
@@ -108,12 +130,16 @@ class RoundParts {
   void clear(Clock::time_point now) {
     ms_ = {};
     waits_ = {};
+    drafts_ = {};
+    planned_ = {};
     part_ = RoundPart::Rest;
     start_ = at_ = now;
   }
 
   std::array<double, kRoundParts> ms_{};
   std::array<uint32_t, 2> waits_{};
+  std::array<uint32_t, 4> drafts_{};
+  std::array<uint32_t, 2> planned_{};
   Clock::time_point start_{}, at_{};
   RoundPart part_ = RoundPart::Rest;
   bool on_ = false;
@@ -148,6 +174,20 @@ inline void round_rows() {
 // The verify's rows are read; the drafts are compared with them.
 inline void round_accept() {
   if (round_parts && round_parts->in_call()) round_parts->enter(RoundPart::Accept);
+}
+
+// `record` records a command list a round needs and does not have: on the step log which requests it is for, why it is
+// recorded and how long that took.
+template <class F>
+void round_records(std::string_view why, std::span<const uint32_t> requests, F&& record) {
+  const auto t0 = RoundParts::Clock::now();
+  record();
+  if (!round_parts) return;
+  std::string of;
+  for (uint32_t q : requests) of += std::format(" {:d}", q);
+  std::print(stderr, "step log: {:.3f} list of requests{} recorded in {:.2f} ms: {}\n",
+             std::chrono::duration<double>(t0.time_since_epoch()).count(), of,
+             std::chrono::duration<double, std::milli>(RoundParts::Clock::now() - t0).count(), why);
 }
 
 // A deferred commit made inside the step: its scope is the commit part, then the part it interrupted goes on.

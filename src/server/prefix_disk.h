@@ -54,6 +54,7 @@ struct DiskMeta {
   uint64_t kv_bytes = 0;         // its KV region
   bool head = false;             // the state region ends with a head image
   bool anywhere = false;         // a restore point off the grid (PrefixCache::reserve's `anywhere`)
+  uint32_t ring_from = 0;        // PrefixCache::reserve's `ring_from`
   std::vector<uint32_t> ids;     // ids [begin, end), exact (full u32: an image position's key may be >= 2^31)
 };
 
@@ -98,7 +99,7 @@ class PrefixDisk {
   // what to do when it cannot.
   PrefixDisk(const DiskConfig& cfg, const DiskIdentity& id);
   // Writes what is queued, then stops the threads: at most what the RAM tier holds, every queued entry being one of
-  // its entries (the queue's limits bound the stores' steady flow; a prefill's held-back entries pass them, write()).
+  // its entries (the queue's limits bound the stores' steady flow; a prompt's entries pass them, write()).
   ~PrefixDisk();
   PrefixDisk(const PrefixDisk&) = delete;
   PrefixDisk& operator=(const PrefixDisk&) = delete;
@@ -113,8 +114,8 @@ class PrefixDisk {
 
   // Queues `state` (meta.state_bytes) and `kv` (meta.kv_bytes) to be written as `name`; both stay valid and
   // unchanged until reap() returns `token`. False when it was skipped: the queue is full or the entry is larger
-  // than the cap (said once). `past_queue`: queued whatever the queue holds and not counted in it - the entries a
-  // prefill held back until its copies had landed (PrefixCache::hold_writes) arrive all at once at its end (a
+  // than the cap (said once). `past_queue`: queued whatever the queue holds and not counted in it - a prompt's
+  // entries come as fast as its calls (a
   // 70,925-id prompt's are 2.8 GB), while the queue's limits are there for a disk slower than a steady flow of stores;
   // the RAM tier already bounds them (and so what a shutdown may have to write out besides the queue).
   bool write(const std::string& name, const DiskMeta& meta, const void* state, const void* kv, void* token,

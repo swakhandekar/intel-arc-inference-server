@@ -166,77 +166,79 @@ int main(int argc, char** argv) {
   CHECK_EQ(spec_slots.row_budget(4), 16u);
   CHECK_EQ(spec_slots.row_budget(8), eng.max_rows() == 32 ? 32u : 8u);   // 8: the pending ids alone, no drafts
 
-  for (uint32_t s = 0; s < kSlots; ++s) {
-    spec_slots.reset(s);
-    spec_slots.prefill({{s, prompts[s].data(), uint32_t(prompts[s].size()), true, false, &greedy, 0}});
-  }
-
-  std::vector<std::vector<uint32_t>> sgot(kSlots);
-  uint64_t total_iters = 0, total_emitted = 0;
-  bool did_truncate = false;
-  while (true) {
-    std::vector<server::BatchEngineIface::SpecRow> rows;
-    std::vector<uint32_t> active;
+  server::RoundPlanner planner = cli::muse::round_planner(eng);
+  for (const bool planned : {false, true}) {   // the planner: chains, or trees where the build has their kernels
+    spec_slots.set_planner(planned ? &planner : nullptr);
     for (uint32_t s = 0; s < kSlots; ++s) {
-      if (sgot[s].size() < kGen) active.push_back(s);
+      spec_slots.reset(s);
+      spec_slots.prefill({{s, prompts[s].data(), uint32_t(prompts[s].size()), true, false, &greedy, 0}});
     }
-    if (active.empty()) break;
-    // Budget split: 16 rows total across active slots -> k = (16 - active) / active (or 15 if active == 1); the second
-    // round is plain, as while more requests run than draft, and the drafts go on after it
-    const uint32_t k_per = total_iters == 1     ? 0u
-                           : active.size() == 1 ? 15u
-                                                : (16u - uint32_t(active.size())) / uint32_t(active.size());
-    std::vector<uint32_t> drafted(active.size(), 0);
-    for (size_t i = 0; i < active.size(); ++i) {
-      rows.push_back({active[i], &greedy, &rng, k_per, nullptr, false, nullptr, nullptr, false, nullptr, &drafted[i]});
-    }
-    auto runs = spec_slots.step_spec(rows);
-    CHECK_EQ(runs.size(), active.size());
-    ++total_iters;
-    for (size_t i = 0; i < active.size(); ++i) {
-      const uint32_t s = active[i];
-      total_emitted += uint32_t(runs[i].size());
-      // Exercise mid-stream truncate_to on slot 1 once it accepts >= 2 tokens in a multi-slot step.
-      if (!did_truncate && active.size() >= 2 && s == 1 && runs[i].size() >= 2) {
-        const uint32_t keep = 1;
-        const uint32_t base_pos = uint32_t(prompts[s].size()) + uint32_t(sgot[s].size());
-        spec_slots.truncate_to(s, base_pos + keep);
-        runs[i].resize(keep);
-        did_truncate = true;
+
+    std::vector<std::vector<uint32_t>> sgot(kSlots);
+    uint64_t total_iters = 0, total_emitted = 0;
+    bool did_truncate = false;
+    while (true) {
+      std::vector<server::BatchEngineIface::SpecRow> rows;
+      std::vector<uint32_t> active;
+      for (uint32_t s = 0; s < kSlots; ++s) {
+        if (sgot[s].size() < kGen) active.push_back(s);
       }
-      for (uint32_t tok : runs[i]) {
-        if (sgot[s].size() < kGen) {
-          sgot[s].push_back(tok);
-        } else {
-          // Trim any overshoot past kGen on this slot via truncate_to.
-          spec_slots.truncate_to(s, uint32_t(prompts[s].size()) + kGen);
-          break;
+      if (active.empty()) break;
+      // Budget split: 16 rows total across active slots -> k = (16 - active) / active (or 15 if active == 1); the second
+      // round is plain, as while more requests run than draft, and the drafts go on after it
+      const uint32_t k_per = total_iters == 1     ? 0u
+                             : active.size() == 1 ? 15u
+                                                  : (16u - uint32_t(active.size())) / uint32_t(active.size());
+      std::vector<uint32_t> drafted(active.size(), 0);
+      for (size_t i = 0; i < active.size(); ++i) {
+        rows.push_back({active[i], &greedy, &rng, k_per, nullptr, false, nullptr, nullptr, false, nullptr, &drafted[i]});
+      }
+      auto runs = spec_slots.step_spec(rows);
+      CHECK_EQ(runs.size(), active.size());
+      ++total_iters;
+      for (size_t i = 0; i < active.size(); ++i) {
+        const uint32_t s = active[i];
+        total_emitted += uint32_t(runs[i].size());
+        // Exercise mid-stream truncate_to on slot 1 once it accepts >= 2 tokens in a multi-slot step.
+        if (!did_truncate && active.size() >= 2 && s == 1 && runs[i].size() >= 2) {
+          const uint32_t keep = 1;
+          const uint32_t base_pos = uint32_t(prompts[s].size()) + uint32_t(sgot[s].size());
+          spec_slots.truncate_to(s, base_pos + keep);
+          runs[i].resize(keep);
+          did_truncate = true;
+        }
+        for (uint32_t tok : runs[i]) {
+          if (sgot[s].size() < kGen) {
+            sgot[s].push_back(tok);
+          } else {
+            // Trim any overshoot past kGen on this slot via truncate_to.
+            spec_slots.truncate_to(s, uint32_t(prompts[s].size()) + kGen);
+            break;
+          }
         }
       }
     }
-  }
-  for (uint32_t s = 0; s < kSlots; ++s) {
-    CHECK_EQ(sgot[s].size(), size_t(kGen));
-    for (uint32_t t = 0; t < kGen; ++t) {
-      if (sgot[s][t] != ref[s][t]) {
-        std::fprintf(stderr, "FAIL step_spec slot %u tok %u: got %u ref %u\n", s, t, sgot[s][t], ref[s][t]);
-        return 1;
+    for (uint32_t s = 0; s < kSlots; ++s) {
+      CHECK_EQ(sgot[s].size(), size_t(kGen));
+      for (uint32_t t = 0; t < kGen; ++t) {
+        if (sgot[s][t] != ref[s][t]) {
+          std::fprintf(stderr, "FAIL step_spec slot %u tok %u: got %u ref %u\n", s, t, sgot[s][t], ref[s][t]);
+          return 1;
+        }
       }
     }
+    const double mean_emitted = double(total_emitted) / double(total_iters * kSlots);
+    std::printf("  [PASS] step_spec (DFlash 2, 4 slots, %s): %llu rounds, all 4x%u tokens exact "
+                "(truncated_midstream=%d, total_emitted=%llu)\n", planned ? "the planner" : "row_budget=16",
+                (unsigned long long)total_iters, kGen, int(did_truncate), (unsigned long long)total_emitted);
+    CHECK(total_iters < kGen);  // must actually accept drafts across batched slots
+    CHECK(did_truncate);
+    (void)mean_emitted;
   }
-  const double mean_emitted = double(total_emitted) / double(total_iters * kSlots);
-  std::printf("  [PASS] step_spec (DFlash 2, 4 slots, row_budget=16): %llu rounds, all 4x%u tokens exact "
-              "(truncated_midstream=%d, total_emitted=%llu)\n",
-              (unsigned long long)total_iters, kGen, int(did_truncate), (unsigned long long)total_emitted);
-  CHECK(total_iters < kGen);  // must actually accept drafts across batched slots
-  CHECK(did_truncate);
-  (void)mean_emitted;
 
-  // --- 5) One active slot, the draft stop and live costs on: each round within the K asked ---
+  // --- 5) One active slot with the planner: each round within the K asked ---
   {
-    server::LiveCost live(server::MtpCost::muse_dflash_by_depth(/*tp=*/false), server::RowCost{true});
-    spec_slots.set_live_costs(&live);
-    spec_slots.set_draft_stop(true);
+    spec_slots.set_planner(&planner);
     CHECK(!spec_slots.adapter(0).drafts_deepest());
     spec_slots.reset(0);
     spec_slots.prefill({{0, prompts[0].data(), uint32_t(prompts[0].size()), true, false, &greedy, 0}});
@@ -249,14 +251,13 @@ int main(int argc, char** argv) {
       got.insert(got.end(), runs[0].begin(), runs[0].end());
     }
     for (uint32_t t = 0; t < kGen; ++t) CHECK_EQ(got[t], ref[0][t]);
-    std::printf("  [PASS] one active slot with the draft stop: every round within the K asked, %u tokens exact\n", kGen);
-    spec_slots.set_draft_stop(false);
-    spec_slots.set_live_costs(nullptr);
+    std::printf("  [PASS] one active slot with the planner: every round within the K asked, %u tokens exact\n", kGen);
+    spec_slots.set_planner(nullptr);
   }
   // What the engine allocated against the plan: the planner counts every buffer.
   {
     namespace rm = runtime::muse;
-    const size_t plan = rm::sizes(eng.desc(), kMaxLen, /*pf_w4a8=*/true, kSlots).total() +
+    const size_t plan = rm::sizes(eng.desc(), rm::whole_pool(kMaxLen, kSlots), /*pf_w4a8=*/true).total() +
                         rm::muse_dflash_bytes(eng.desc(), kSlots);
     std::printf("device memory: %.1f MB allocated, %.1f MB planned\n", double(eng.device_bytes()) / 1e6,
                 double(plan) / 1e6);

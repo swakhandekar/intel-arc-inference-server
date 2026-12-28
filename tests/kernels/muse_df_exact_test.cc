@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <random>
 #include <string>
@@ -207,11 +208,14 @@ const Edge kEdges[] = {
 constexpr uint32_t kNEdges = sizeof(kEdges) / sizeof(kEdges[0]);
 static_assert(kNEdges <= G, "an edge a work-group");
 
-void df_mail_sum(Dev& dev, Tally& t, uint32_t rank) {
+// `row`: the kernel that takes a row a work-group (skipped where the build does not hold it).
+void df_mail_sum(Dev& dev, Tally& t, uint32_t rank, bool row = false) {
+  const std::string bin = row ? "muse_df_sum_row_TP" : "muse_df_embed_TP", entry = row ? "muse_df_sum_row" : "muse_df_mail_sum";
+  if (row && !std::filesystem::exists(kernels::path(bin))) return;
   constexpr uint32_t kSlotWords = kRows * (H / 2), kBoxWords = 2 * kSlotWords;   // runtime::muse::MuseDFlash's box
-  l0::Module mod(dev.ctx, kernels::path("muse_df_embed_TP"));
-  l0::Kernel k = mod.kernel("muse_df_mail_sum");
-  k.group_size(128);
+  l0::Module mod(dev.ctx, kernels::path(bin));
+  l0::Kernel k = mod.kernel(entry.c_str());
+  k.group_size(row ? H / 8 : 128);
   void* d_part = dev.alloc(size_t(kRows) * H * 4);
   void* d_land = dev.filled(size_t(kBoxWords) * 4);
   void* d_peer = dev.filled(size_t(kBoxWords) * 4);
@@ -222,7 +226,7 @@ void df_mail_sum(Dev& dev, Tally& t, uint32_t rank) {
   std::uniform_int_distribution<int> kd(-100, 100);
   std::vector<uint32_t> sent_before(kBoxWords, 0);
   for (uint32_t call = 1; call <= 2; ++call) {
-    const std::string what = "muse_df_mail_sum card " + std::to_string(rank) + " call " + std::to_string(call);
+    const std::string what = entry + " card " + std::to_string(rank) + " call " + std::to_string(call);
     std::vector<float> part(size_t(kRows) * H, 0.0f);
     std::vector<uint16_t> peer(size_t(kRows) * H, 0);
     std::vector<uint8_t> nan(size_t(kRows) * H, 0);
@@ -273,7 +277,7 @@ void df_mail_sum(Dev& dev, Tally& t, uint32_t rank) {
     k.arg_ptr(4, d_state);
     k.arg(5, uint32_t(1) << 10);
     k.arg(6, rank);
-    dev.run(k, G, kRows);
+    dev.run(k, row ? 1 : G, kRows);
 
     std::vector<uint16_t> own(part.size());
     std::vector<float> want(part.size());
@@ -312,6 +316,14 @@ void df_mail_sum(Dev& dev, Tally& t, uint32_t rank) {
     same(t, dev.down<uint32_t>(d_state, kStateWords), std::vector<uint32_t>(kStateWords, 0), what + ": the state");
     same(t, dev.down<uint32_t>(d_ctr, G * kRows), std::vector<uint32_t>(G * kRows, call), what + ": the call counters");
   }
+  // a peer whose words never come: the state says so, a missing word counts as 0
+  std::vector<float> part(size_t(kRows) * H);
+  for (float& v : part) v = std::ldexp(float(kd(rng)), -4);
+  dev.put(d_part, part);
+  dev.run(k, row ? 1 : G, kRows);
+  t.fail(entry + " without a peer: the status is a timeout", dev.down<uint32_t>(d_state, kStateWords)[0] != 1u, 1);
+  t.fail(entry + " without a peer: the card's own rows",
+         float_diffs(dev.down<float>(d_part, part.size()), part, entry + " without a peer"), part.size());
   dev.release();
 }
 
@@ -426,8 +438,10 @@ void df_topk_cross(Dev& dev, Tally& t) {
   dev.release();
 }
 
-// df_topk at Muse's builds: N rows of the head a draft row, the ids offset by `base`.
-void df_topk(Dev& dev, Tally& t, const char* bin, uint32_t N, uint32_t base) {
+// df_topk at Muse's builds: N rows of the head a draft row, the ids offset by `base`. With `first` (skipped where the
+// build does not hold it) its df_candidate_select1 does the first stage: chunks of at least 16 candidates.
+void df_topk(Dev& dev, Tally& t, const char* bin, uint32_t N, uint32_t base, const char* first = nullptr) {
+  if (first && !std::filesystem::exists(kernels::path(first))) return;
   const uint32_t chunks = (N + 4095) / 4096, R = kDraftRows;
   std::mt19937 rng(N + base);
   std::uniform_real_distribution<float> ud(-10.0f, 10.0f);
@@ -444,14 +458,17 @@ void df_topk(Dev& dev, Tally& t, const char* bin, uint32_t N, uint32_t base) {
   row(3)[19] = 2.0f;
   row(3)[N - 1] = 1.0f;
   for (uint32_t i = 0; i < N; i += 3) row(4)[i] = 9.5f;           // many equal values: the 16 lowest ids
-  std::fill(row(5), row(5) + N, nan);                             // five candidates: the rest is padding
-  for (const uint32_t i : {3u, 4100u, 50000u, N - 2, N - 4097}) row(5)[i] = float(i % 7);
-  std::fill(row(6), row(6) + N, nan);                             // none
+  if (!first) {
+    std::fill(row(5), row(5) + N, nan);                           // five candidates: the rest is padding
+    for (const uint32_t i : {3u, 4100u, 50000u, N - 2, N - 4097}) row(5)[i] = float(i % 7);
+    std::fill(row(6), row(6) + N, nan);                           // none
+  }
   std::fill(row(7), row(7) + N, -kInf);                           // -inf only: ids 0..15
   for (uint32_t i = 0; i < 16; ++i) row(8)[4096 * 2 + 256 * i + 3] = 20.0f;   // sixteen equal in one lane of a chunk
   row(8)[4096 * 2 + 256 * 7 + 4] = 20.0f;
   l0::Module mod(dev.ctx, kernels::path(bin));
-  l0::Kernel k1 = mod.kernel("df_topk_stage1"), k2 = mod.kernel("df_topk_stage2");
+  l0::Module mod1(dev.ctx, kernels::path(first ? first : bin));
+  l0::Kernel k1 = mod1.kernel(first ? "df_candidate_select1" : "df_topk_stage1"), k2 = mod.kernel("df_topk_stage2");
   void* d_part = dev.filled(size_t(R) * chunks * kTopK * 8);
   void* d_c = dev.filled(R * kTopK * 4, 0xA5);
   void* d_u = dev.filled(R * kTopK * 4, 0xA5);
@@ -481,8 +498,8 @@ void df_topk(Dev& dev, Tally& t, const char* bin, uint32_t N, uint32_t base) {
       want_u[j * kTopK + i] = c[i].v;
     }
   }
-  same(t, dev.down<uint32_t>(d_c, R * kTopK), want_c, std::string(bin) + ": the ids");
-  same(t, dev.down<float>(d_u, R * kTopK), want_u, std::string(bin) + ": the values");
+  same(t, dev.down<uint32_t>(d_c, R * kTopK), want_c, std::string(first ? first : bin) + ": the ids");
+  same(t, dev.down<float>(d_u, R * kTopK), want_u, std::string(first ? first : bin) + ": the values");
   dev.release();
 }
 
@@ -741,10 +758,13 @@ int main() {
   df_embed(dev, t, "muse_df_embed_TP");
   df_copies(dev, t);
   for (uint32_t rank = 0; rank < 2; ++rank) df_mail_sum(dev, t, rank);
+  for (uint32_t rank = 0; rank < 2; ++rank) df_mail_sum(dev, t, rank, /*row=*/true);
   df_topk_cross(dev, t);
   df_topk(dev, t, "muse_df_topk", kVocab, 0);
   df_topk(dev, t, "muse_df_topk_B0", kVocab / 2, 0);
   df_topk(dev, t, "muse_df_topk_B101024", kVocab / 2, kVocab / 2);
+  df_topk(dev, t, "muse_df_topk", kVocab, 0, "muse_df_top16");
+  df_topk(dev, t, "muse_df_topk_B101024", kVocab / 2, kVocab / 2, "muse_df_top16_TP");
   df_select(dev, t);
   df_norm(dev, t, "muse_df_prep_M16");
   df_norm(dev, t, "muse_df_prep_M16_TP");

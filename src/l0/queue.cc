@@ -6,6 +6,11 @@
 #include "l0/fence.h"
 
 namespace l0 {
+ListsInFlight& lists_in_flight() {
+  static ListsInFlight* const lists = new ListsInFlight;   // outlives every list a static object holds
+  return *lists;
+}
+
 Queue::Queue(Context& ctx, uint32_t ordinal) : ctx_(&ctx) {
   ze_command_queue_desc_t d{};
   d.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
@@ -23,15 +28,20 @@ void Queue::execute(CmdList& list, Fence* fence) {
   execute(1, &h, fence);
 }
 void Queue::execute(uint32_t count, ze_command_list_handle_t* lists, Fence* fence) {
+  const std::span<const void* const> of(reinterpret_cast<const void* const*>(lists), count);
+  lists_in_flight().check(of);
   if (common::round_parts) common::round_parts->submitting();
   ZE_CHECK(zeCommandQueueExecuteCommandLists(q_, count, lists, fence ? fence->handle() : nullptr));
-  ++submissions_;
+  const uint64_t n = lists_in_flight().submitted(made_, of);
+  if (fence) fence->submitted(made_, n);
   if (common::round_parts) common::round_parts->waiting();   // the card runs from here
 }
 void Queue::synchronize() {
   if (common::round_parts) common::round_parts->waiting();
   common::beside_wait();
+  const uint64_t n = made_->made;
   ZE_CHECK(zeCommandQueueSynchronize(q_, UINT64_MAX));
+  made_->waited(n);
   if (common::round_parts) common::round_parts->waited();
 }
 }  // namespace l0

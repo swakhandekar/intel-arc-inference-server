@@ -39,6 +39,25 @@ class SyncEvent {
   ze_event_handle_t e_ = nullptr;
 };
 
+// A submission held on its cards until the host lets it start: one event the host signals, and a card's closed list that
+// only waits for it, put ahead of the lists it holds in their submission. The host submits them while the cards still run
+// the work before them, writes what those lists copy in from host memory, and opens the gate. A closed gate that a card
+// has reached stops every other list of that card's compute engine too: whoever shuts it opens it, whatever happens in
+// between, and asks nothing of the card before but read(): a copy of card memory on the copy engine, which it does not
+// stop.
+class Gate {
+ public:
+  explicit Gate(const std::vector<Context*>& cards);
+  void shut() { e_.host_reset(); }   // before the lists are submitted; no submitted list waits on it any more
+  void open() { e_.host_signal(); }
+  ze_command_list_handle_t list(uint32_t card) const { return lists_.at(card).handle(); }
+  void read(uint32_t card, void* host, const void* device, size_t bytes);
+
+ private:
+  SyncEvent e_;
+  std::vector<CmdList> lists_, copies_;
+};
+
 // tensor parallel prefill: `count` events of SyncEvent's kind in ONE pool - a chunk pair's crossings need
 // ~1000 (each unit's ready and sent, per card and chunk), too many for a pool each. The same flags (host-visible,
 // IPC so the driver keeps them plain events), the same scopes; created for every device in `devices`.

@@ -64,17 +64,16 @@ struct TopRows {
 // min_p, top-p and the logit transform read the top-k only.
 bool top_rows_exact(const Sampling& s, uint32_t cover);
 // Whether a sampled request's rows are read as candidates: top_rows_exact, or penalties that only lower logits
-// (presence and frequency >= 0, repetition >= 1) with the top-k set and at most `cover` and no banned ids. Under such
-// a penalty a row is decided on its candidates where filter_top_penalised says so, and that row alone is read whole
-// where it does not. A penalty that can raise a logit (a negative one, repetition below 1) or banned ids: the whole
-// rows.
+// (presence and frequency >= 0, repetition >= 1), banned ids and header rules, with the top-k set and at most `cover`.
+// There a row is decided on its candidates where filter_top_penalised says so, and that row alone is read whole where
+// it does not. A penalty that can raise a logit (a negative one, repetition below 1): the whole rows.
 bool top_rows_usable(const Sampling& s, uint32_t cover);
 // filter_probs over row i of the candidate rows with the request's penalties over `tail` (filter_probs' tail), put on
 // the candidates by the same fp32 operations (filter_top with a tail): the same ids, probabilities and mass as
 // filter_probs over the penalised whole row wherever the row's top-k penalised candidates all sit above its cover-th
 // best raw logit - an id past the candidates has a raw logit at most that and a penalty only lowers it (strictly
-// above: an equal logit with a lower id would sort first). With a grammar (Sampling::grammar) the candidates it refuses
-// after `tail` are dropped first, and the bound must hold for top-k of the ones it allows - or the candidates hold every
+// above: an equal logit with a lower id would sort first). With a grammar (Sampling::grammar) or banned ids the
+// candidates refused after `tail` are dropped first, and the bound must hold for top-k of the ones it allows - or the candidates hold every
 // id it allows (fewer than top-k: those). Fewer than top-k above the bound still decide the row where top-p cuts among
 // them however much the ids at or below the bound weigh: the same ids, FilteredProbs::scaled. (Constrained decoding
 // lives there: the grammar refuses most of the 64 candidates, the top id holds nearly all of the mass.) std::nullopt

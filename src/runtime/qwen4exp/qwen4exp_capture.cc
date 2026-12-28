@@ -13,6 +13,7 @@
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/qwen4exp_layout.h"
 #include "runtime/control.h"
+#include "runtime/tp_protocol.h"
 
 // qwen4exp_capture.cc - one device's Qwen3.8-Flash-Next decode list (qwen4exp_capture.h has the walk in one
 // table) and, verify and draft lists. Every binding site names the kernel it honours; argument
@@ -441,7 +442,7 @@ class Walk {
       if (!hct) k.arg_ptr(a++, buf);
       k.arg_ptr(a, t->fold_ctr);
       k.arg_ptr(a + 1, t->state);
-      k.arg<uint32_t>(a + 2, t->spin_limit);
+      k.arg<uint32_t>(a + 2, tp::spin_rounds(hct ? tp::tail_wait(kq::tp_fold_g(sh())) : tp::flag_wait(M_), t->spin_limit));
       if (hct) {
         tail_args(k, a + 3, w);
         launch(k, 1, M_);
@@ -483,7 +484,7 @@ class Walk {
     flush_tail();
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
-      it = step_.modules.emplace(variant, std::make_unique<l0::Module>(ctx_, kernels::path(variant))).first;
+      it = step_.modules.emplace(variant, ctx_.module(kernels::path(variant))).first;
     step_.kernels.push_back(std::make_unique<l0::Kernel>(*it->second, entry));
     l0::Kernel& k = *step_.kernels.back();
     k.group_size(wg);
@@ -1456,7 +1457,7 @@ class Walk {
       k.arg_ptr(2, t.peer_land);
       k.arg_ptr(3, t.land);
       k.arg_ptr(4, t.state);
-      k.arg<uint32_t>(5, t.spin_limit);
+      k.arg<uint32_t>(5, tp::spin_rounds(tp::Wait::Pair, t.spin_limit));
       k.arg<uint32_t>(6, t.rank);
       k.arg_ptr(7, b_->y.ptr());
       launch(k, d_.hidden / kq::kTpFinishWg, M_);
@@ -1480,7 +1481,7 @@ class Walk {
     k.arg_ptr(1, tp_->peer_rot_box);
     k.arg_ptr(2, tp_->rot_box);
     k.arg_ptr(3, t.state);
-    k.arg<uint32_t>(4, t.spin_limit);
+    k.arg<uint32_t>(4, tp::spin_rounds(tp::Wait::Rotation, t.spin_limit));
     k.arg<uint32_t>(5, t.rank);
     k.arg<uint32_t>(6, 0u);
     launch(k, kq::kRotTpGroups, d_.top_k, M_);
@@ -1561,7 +1562,7 @@ class Walk {
         k.arg_ptr(2, t->peer_land);
         k.arg_ptr(3, t->land);
         k.arg_ptr(4, t->state);
-        k.arg<uint32_t>(5, t->spin_limit);
+        k.arg<uint32_t>(5, tp::spin_rounds(tp::Wait::Pair, t->spin_limit));
         k.arg<uint32_t>(6, t->rank);
         if (w) {
           tail_args(k, 7, w);

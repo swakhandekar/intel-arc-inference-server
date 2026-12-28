@@ -23,6 +23,7 @@
 #include <print>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kernels/kernels.h"
@@ -104,15 +105,33 @@ inline void check_int8_prefill_kv8(runtime::PrefillBackend backend, runtime::KvC
                              "bf16 prompt pass (--prefill-backend l0) or the bf16 cache");
 }
 
-// The startup notice while the int8 prompt pass is on: what it costs against the bf16 prompt pass. Printed once, with
-// the startup lines (b70-serve, b70-decode).
-inline void notice_int8_prefill(runtime::PrefillBackend backend, const model::ModelDesc&) {
-  if (backend != runtime::PrefillBackend::L0Int8) return;
-  std::print(stderr, "the int8 prompt pass is on: every prompt linear, the context (KV cache) and the prompt's "
-                     "attention scores run in int8, 40-47 % faster than the bf16 pass. "
-                     "Measured on Qwen3.8-27B against the bf16 pass: the most likely next token differs at "
-                     "3 of 585 positions; 0 of 12 long exact-copy tool calls changed; the long-prompt gate passed. For "
-                     "full quality, use the default bf16 pass (--prefill-backend l0).\n");
+// The startup notice while the int8 prompt pass is on, for each model: its speed against the bf16 pass (docs/benchmarks.md)
+// and what it changes. The copies: 12 tool calls a model that write about 500 ids of a file back from prompts of 3k to
+// 32k ids, on two cards, counted over the ids the bf16 pass copies right. The line ranges: 48 calls more on prompts of 8k
+// ids, read to the end of the first line they copy.
+inline std::string int8_prefill_text(std::string_view model) {
+  struct Int8Pass {
+    std::string_view model, faster, copies;
+  };
+  static constexpr Int8Pass kModels[] = {
+      {"Qwen3.8-27B", "62 to 76 %", "of 6,504 ids copied from a file into tool calls it got 1 wrong, the first space of a copy"},
+      {"Qwen4-35B-A3B", "16 to 22 %", "of 6,505 ids copied from a file into tool calls it got none wrong"},
+      {"Qwen3.8-Flash-Next", "22 to 26 %",
+       "of 6,499 ids copied from a file into tool calls it got 2 wrong, the start of one copy and one digit of a hash; asked for "
+       "48 line ranges of a file, it began at the right line in 31 calls, as many as the bf16 pass"},
+      {"Inkling 2 Mini", "3 to 34 %", "of 6,170 ids copied from a file into tool calls it got none wrong"},
+      {"Muse Glimmer 1.5", "47 to 92 %", "of 5,035 ids copied from a file into tool calls it got 1 wrong, which ends a copy early"},
+  };
+  Int8Pass at{model, "", "what it changes is not measured"};
+  for (const Int8Pass& m : kModels)
+    if (m.model == model) at = m;
+  return std::format("the int8 prompt pass is on: it reads prompts {}{}faster than the bf16 pass and is less exact. On {} {}. "
+                     "For full quality, use the default bf16 pass (--prefill-backend l0)", at.faster,
+                     at.faster.empty() ? "" : " ", model, at.copies);
+}
+// Printed once, with the startup lines.
+inline void notice_int8_prefill(runtime::PrefillBackend backend, std::string_view model) {
+  if (backend == runtime::PrefillBackend::L0Int8) std::print(stderr, "{}\n", int8_prefill_text(model));
 }
 
 // `--kv-cache bf16|int8` (default runtime::default_kv_cache(): B70_KV_CACHE, unset

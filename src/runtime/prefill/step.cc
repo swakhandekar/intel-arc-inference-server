@@ -141,6 +141,7 @@ struct WalkRun {
   const void* pages;
   const PrefillTaps* taps;
   const uint32_t* rpos;   // the run's rotary positions (ChunkMedia::pos3), or null
+  const std::function<void(uint32_t)>* state_at;   // PassRun::state_at
 };
 WalkRun walk_run(const PassRun& r, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem) {
   const PrefillSlot* slot = r.slot;
@@ -154,7 +155,8 @@ WalkRun walk_run(const PassRun& r, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_me
           slot && !pages ? slot->kv_base : 0,
           pages,
           r.taps,
-          r.media ? r.media->pos3 : nullptr};
+          r.media ? r.media->pos3 : nullptr,
+          r.state_at};
 }
 
 // After the embedding gather: the rows of every run's media over the pass's residual rows (row0 + chunk row) - the
@@ -221,6 +223,7 @@ void mixer_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
       gdn_calls(cx, kc, s, calls, reinterpret_cast<float*>(r.gdn_base + size_t(gdn) * gdn_state_stride),
                 reinterpret_cast<uint16_t*>(r.ring_base + size_t(gdn) * conv_ring_stride), small.gdn.ptr(), zb, one_card,
                 sgn);
+      if (r.state_at) (*r.state_at)(gdn);
     }
     ++gdn;
     pf_linear(cx, kc, s, m, l, LinearId::OutProj, s.mixer_out.as<uint16_t>(), C, backend, q, out, out_bf16, resid, had);
@@ -380,20 +383,7 @@ void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMode
   if (kv8) require_kv8_path(backend);
   contract_assert(gdn_state_stride * d.gdn_layers == gdn_state_mem.size());
   contract_assert(conv_ring_stride * d.gdn_layers == conv_ring_mem.size());
-  // the runs: contiguous from row 0, each within its slot's positions, each slot at most once
-  for (size_t i = 0; i < runs.size(); ++i) {
-    const PassRun& r = runs[i];
-    require(r.rows > 0 && r.ctrl != nullptr, "a run without rows or Control");
-    require(i == 0 || r.row0 == runs[i - 1].row0 + runs[i - 1].rows, "the runs are not contiguous in order");
-    require(size_t(r.pos) + r.rows + (r.slot ? r.slot->kv_base : 0) <=
-                size_t(r.slot && r.slot->positions ? r.slot->positions : max_len),
-            "a run's pos + rows exceeds its slot's positions");
-    require(!r.taps || (r.taps->dst && r.taps->sites && r.taps->sites->size() == size_t(d.layers) + 1 &&
-                        r.taps->sites->back().empty()),
-            "a run's taps do not cover every layer, or tap the final norm's fold");
-    for (size_t j = 0; j < i; ++j)
-      require(runs[j].slot != r.slot && runs[j].ctrl != r.ctrl, "two runs of one slot in a pass");
-  }
+  if (const char* const why = pass_error(runs, max_len, d.layers)) require(false, why);
   const uint32_t C = runs.back().row0 + runs.back().rows;
 
   // embed: ids -> resid, bf16 [C][hidden].

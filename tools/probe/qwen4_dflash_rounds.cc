@@ -51,10 +51,11 @@
 // `--counts 2,4,8,16x2` with `rows`: only these request counts (NxR: R rows a request; past the first row group R 1 and
 // 2 run the narrow list), each timed (two at K 7 and at K 3, the others at K 3) and its
 // list profiled. `--slots 3,12` with `rows`: only one request on each of these slots (ascending), at K 3: requests of
-// different session groups, as others leave. `--mix` with `rows`: request r's prompt is the r-th file of `prompt.ids` (as many as --seqs) in place of
+// different session groups, as others leave. `--times` with `rows`: the steps' times alone, no list profiled, and on one
+// card the one request's verify prices first, as on tp. `--mix` with `rows`: request r's prompt is the r-th file of `prompt.ids` (as many as --seqs) in place of
 // a cut of one prompt: texts of different kinds route to more distinct experts a step.
 //   qwen4_dflash_rounds <checkpoint> <drafter> <prompt.ids>[,...]|<prompts.list> one|tp <rounds>
-//                       [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N] [--seqs N] [--counts N,..] [--slots N,..] [--mix] [--launches]
+//                       [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N] [--seqs N] [--counts N,..] [--slots N,..] [--mix] [--times] [--launches]
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -89,6 +90,7 @@ namespace rq = runtime::qwen4exp;
 using namespace probe_dflash;
 
 bool g_launches = false;   // --launches
+bool g_times = false;      // --times
 std::vector<Ids> g_mix;    // --mix: each request's prompt
 std::vector<std::pair<uint32_t, uint32_t>> g_counts;   // --counts: requests, rows a request (0: the default K)
 std::vector<uint32_t> g_slots;   // --slots: the slots of the only step timed
@@ -408,6 +410,7 @@ uint32_t rows_pool_pages(const std::vector<std::pair<std::string, Ids>>& prompts
 // a row list's launches profiled (8 replays) under a marker line naming the requests and their K
 template <class E>
 void profile_set(E& e, const std::vector<typename E::Run>& runs) {
+  if (g_times) return;
   std::string label;
   for (const auto& r : runs) label += (label.empty() ? "" : "/") + std::to_string(r.k);
   std::printf("== rows profile: %zu requests at K %s\n", runs.size(), label.c_str());
@@ -653,6 +656,8 @@ int main(int argc_in, char** argv_in) {
     const std::string w = argv_in[i];
     if (w == "--launches") {
       g_launches = true;
+    } else if (w == "--times") {
+      g_times = true;
     } else if (w == "--mix") {
       mix = true;
     } else if ((w == "--kv-cache" || w == "--max-len" || w == "--seqs" || w == "--counts" || w == "--slots") &&
@@ -681,7 +686,7 @@ int main(int argc_in, char** argv_in) {
   const std::string last = argc == 8 ? argv[7] : "";
   if (argc < 6 || argc > 8 || (argc == 8 && last != "stop" && last != "rows" && last != "list")) {
     std::fprintf(stderr, "usage: qwen4_dflash_rounds <checkpoint> <drafter> <prompt.ids>[,...]|<prompts.list> "
-                 "one|tp <rounds> [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N] [--seqs N] [--counts N,..] [--slots N,..] [--launches]\n");
+                 "one|tp <rounds> [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N] [--seqs N] [--counts N,..] [--slots N,..] [--mix] [--times] [--launches]\n");
     return 2;
   }
   const bool stop = last == "stop", rows = last == "rows", list = last == "list";
@@ -785,6 +790,13 @@ int main(int argc_in, char** argv_in) {
   else
     each([&](const Ids& prompt) {
       if (rows) {
+        if (g_times) {   // one request's prices first (b70-serve's load-time measure)
+          e.select(0);
+          const auto [ms, draft_ms] = price(e, prompt);
+          std::printf("verify by rows at pos %zu, one request (ms, the median of 8):", prompt.size());
+          for (uint32_t m = 1; m <= server::LiveCost::kRows; ++m) std::printf(" %u: %.3f", m, ms[m - 1]);
+          std::printf("; the draft pass %.3f ms\n", draft_ms);
+        }
         run_rows(e, prompt, rounds, seqs);
         if (g_launches) profile_draft_rows(e, drafter, *ctx.back(), 16);
       } else {

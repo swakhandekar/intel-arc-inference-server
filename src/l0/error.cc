@@ -1,9 +1,12 @@
 #include "l0/error.h"
 
+#include <atomic>
+#include <chrono>
 #include <format>
 #include <vector>
 
 #include "common/enum_reflect.h"
+#include "common/host_memory.h"
 
 namespace l0 {
 namespace {
@@ -46,6 +49,21 @@ void device_lost(const char* call) {
   common::card_fault(std::format("ZE_RESULT_ERROR_DEVICE_LOST in {}: the driver reset {}, and this process cannot use it "
                                  "again. Start it again; if the card is lost again or not found, reboot the machine (the "
                                  "kernel log, dmesg, has the reason)", call, lost_cards()));
+}
+void LateWait::second() {
+  const uint64_t moved = common::host_swap().moved;
+  if (++seconds_ == 1) {
+    moved_ = moved;
+    return;
+  }
+  constexpr uint64_t kMuch = uint64_t(64) << 20;
+  static std::atomic<int64_t> said{INT64_MIN};   // one line a minute for every thread's waits
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  int64_t last = said;
+  if (moved < moved_ + kMuch || (last != INT64_MIN && now - last < 60) || !said.compare_exchange_strong(last, now)) return;
+  std::print(stderr, "warning: a card's work has taken {:d} s so far, and the machine moved {:.1f} GB to or from swap "
+                     "meanwhile: {}\n", seconds_, double(moved - moved_) / 1e9, common::host_memory_advice());
 }
 void work_stuck(const char* call, ze_result_t r) { common::card_fault(stuck_text(call, r)); }
 void end_process(const char* call, ze_result_t r) {

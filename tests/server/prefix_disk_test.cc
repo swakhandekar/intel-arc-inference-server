@@ -54,7 +54,7 @@ uint64_t prefix_hash(const Ids& ids, uint32_t n) {
 }
 
 void store(PrefixCache& c, const Ids& ids, uint32_t end) {
-  const PrefixCache::Slot s = c.reserve(ids, end, end % kB == 0);
+  const PrefixCache::Slot s = c.reserve(ids, end, end % kB == 0, false, false, /*ring_from=*/end / 2);
   if (s.state) {
     std::memset(s.state, 0, kState);
     const uint64_t h = prefix_hash(ids, end);
@@ -188,6 +188,7 @@ void test_restart() {
     CHECK_EQ(c.disk_entries(), kEntries10);
     const PrefixCache::Plan after = c.plan(b, {}, false);
     CHECK(after.kind == PrefixCache::Plan::Restore && after.restart == before.restart && after.kv_from == 0);
+    CHECK(before.ring_from == 5 && after.ring_from == 5);
     CHECK_EQ(after.disk_entries, uint32_t(kEntries10 - 2));   // the snapshot at 10 and the two blocks under it
     CHECK(after.disk_bytes > 0);
     check_plan(after, b);
@@ -234,6 +235,38 @@ void test_evict_and_promote() {
   CHECK_EQ(dir.files().size(), 2 * kEntries10);   // nothing was lost on the way
   std::printf("evict: RAM eviction keeps the disk copy, a later plan promotes it (%u entries, %zu B read) OK\n",
               p.disk_entries, p.disk_bytes);
+}
+
+// A full RAM tier drops a chat's earlier snapshots before another chat's only one, though that was used longer ago;
+// they are still on disk and a turn that starts there reads one back.
+void test_old_snapshots() {
+  TempDir dir;
+  MallocAlloc m;
+  const Ids b = seq(4, 5000), a = seq(15, 100), x = seq(4, 9000);
+  constexpr size_t kOne = kB * kKv + kState;   // a block and its snapshot
+  PrefixCache c(kOne + 3 * kOne + kState + 3 * kKv, kState, kKv, kB, m);   // b's, and a's at 4, 8, 12 and 15
+  c.enable_disk(dir.config());
+  prefill(c, b);
+  prefill(c, a);
+  CHECK_EQ(c.bytes_used(), c.budget());
+  wait_for("the writes", [&] { return c.disk_entries() == 2 + 7; });
+  prefill(c, x);
+  for (const Ids& s : {b, a}) {
+    const Ids next = cat(s, seq(3, 700));
+    const PrefixCache::Plan p = c.plan(next, {}, false);
+    CHECK_EQ(p.restart, uint32_t(s.size()));
+    CHECK_EQ(p.disk_entries, 0u);   // all of it in RAM
+    check_plan(p, next);
+    c.release();
+  }
+  const Ids rewritten = cat(Ids(a.begin(), a.begin() + 9), seq(3, 800));
+  const PrefixCache::Plan p = c.plan(rewritten, {}, false);
+  CHECK_EQ(p.restart, 8u);
+  CHECK_EQ(p.disk_entries, 1u);
+  check_plan(p, rewritten);
+  c.release();
+  CHECK(c.bytes_used() <= c.budget());
+  std::printf("earlier snapshots: they leave RAM first and come back from disk OK\n");
 }
 
 // A promotion larger than the RAM tier: the plan restores from an earlier point that fits, or runs cold - and returns.
@@ -798,6 +831,7 @@ void test_auto_cap() {
 int main() {
   test_restart();
   test_evict_and_promote();
+  test_old_snapshots();
   test_too_big_for_ram();
   test_damaged_files();
   test_namespaces();

@@ -1,4 +1,4 @@
-// The end of a server whose card is gone: the serial server on one mock card and the scheduler's over two
+// The end of a server whose card is gone: the one-request server on one mock card and the scheduler's over two
 // (cli::ReplicaEngine), each step waiting on a real l0::Fence over driver calls replaced here, in a child process.
 //   lost   the fence wait returns ZE_RESULT_ERROR_DEVICE_LOST while one request runs, one streams and others wait: every
 //          client gets the error, the log names the card, its PCI address and the remedy, the exit code is 1
@@ -28,6 +28,7 @@
 #include "common/card_fault.h"
 #include "l0/error.h"
 #include "l0/fence.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 
@@ -99,13 +100,14 @@ struct Card : StateMockEngine {
   options.served_model = "mock-model";
   options.eos_ids = {248046};
   options.queue_depth = 8;
+  EngineSlots slots(c0);
   std::unique_ptr<cli::ReplicaEngine> engine;
   std::unique_ptr<server::Server> server;
   if (two) {
     engine = std::make_unique<cli::ReplicaEngine>(std::vector<cli::ReplicaEngine::Card>{{&c0, 8}, {&c1, 8}}, false, true);
     server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, engine.get());
   } else {
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options);
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, &slots);
   }
   std::thread([&] {
     int port = 0;

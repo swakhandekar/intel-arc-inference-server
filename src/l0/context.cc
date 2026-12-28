@@ -116,6 +116,14 @@ void Context::reserve_scratch(const std::string& kernel_dir) {
   });
 }
 
+std::shared_ptr<Module> Context::module(const std::string& bin_path) {
+  const std::lock_guard lock(modules_mu_);
+  std::weak_ptr<Module>& at = modules_[bin_path];
+  std::shared_ptr<Module> m = at.lock();
+  if (!m) at = m = std::make_shared<Module>(*this, bin_path);
+  return m;
+}
+
 uint32_t Context::gpu_count() {
   require_gpu_lock_if_set();
   ZE_CHECK(zeInit(ZE_INIT_FLAG_GPU_ONLY));

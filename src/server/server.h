@@ -104,10 +104,10 @@ struct Options {
   // from RAM and a restart. Off (an empty dir) by default; needs prefix_cache_bytes != 0.
   DiskConfig prefix_disk;
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
-  // prompt-end snapshot sits at len - 1 (PrefixSession::begin). Completions never do.
+  // prompt-end snapshot sits at len - 1 (PrefixSlots). Completions never do.
   bool prefix_split_last = false;
   // a prefix cache hit never resumes from state decode wrote: a follow-up turn over an earlier answer restores the last
-  // prompt-pass snapshot before it and the prompt pass computes the answer again (PrefixSession's recompute_answers)
+  // prompt-pass snapshot before it and the prompt pass computes the answer again (PrefixSlots' recompute_answers)
   bool recompute_answers = false;
   // `--spec mtp`: with an MTP engine (mtp_k() > 0), choose each iteration's K
   // per request (server::AdaptiveK, K <= min(mtp_adaptive.max_k, mtp_k())). Off: every
@@ -145,7 +145,7 @@ struct Options {
   // with no window (the head attends to the whole context: any earlier source counts) and K up to mtp_k(); without
   // lookup drafts the iteration is an MTP one - the per-step draft choice (server::StepK) for greedy requests where
   // mtp_auto has it, AdaptiveK otherwise, each fed only by its own iterations. Through
-  // EngineIface::step_drafts_or_chosen; needs an engine with mtp_lookup(), one engine (not under the scheduler), and
+  // EngineIface::step_drafts_or_chosen; needs an engine with mtp_lookup(), one request a card, and
   // neither spec_lookup nor spec_dflash_lookup - the Server constructor refuses anything else.
   bool spec_mtp_lookup = false;
   // How b70-serve runs the model on the cards, for the startup line ("1 card", "pp - ...", "replica - ..."); empty
@@ -154,7 +154,7 @@ struct Options {
   // POST /v1/control/reconfigure's settings (b70-serve sets it where its engine switches some in place); empty: the
   // route answers that this server switches nothing in place.
   Reconfigure reconfigure;
-  // --prefill-chunk, a server of several requests only (SchedulerOptions::prefill_rows): the most prompt ids a prefill
+  // --prefill-chunk (SchedulerOptions::prefill_rows): the most prompt ids a prefill
   // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
   // engine's own.
   uint32_t prefill_chunk = 0;
@@ -224,12 +224,12 @@ class LoadingListener {
 
 class Server {
  public:
-  // b70-serve --parallel replica: with `batch` (an engine of more than one slot, e.g.
-  // cli::ReplicaEngine - one engine per card) every request goes through server::Scheduler: up to slots() at once,
-  // each granted a slot, its prefix cache per slot (PrefixSlots over the one host store), --prefix-split-last,
-  // MTP / prompt lookup per request, the request log, a client disconnect cancelling its request. `deps.engine`
-  // is then not driven (only its properties are read). Null, or one slot: the serial server.
-  Server(Deps deps, Options opts, BatchEngineIface* batch = nullptr);
+  // Every request goes through server::Scheduler over `batch` (cli::SlotsEngineT: one slot or several on a card or a tp
+  // pair; cli::ReplicaEngine: one engine per card): up to slots() at once, each granted a slot, its prefix cache per
+  // slot (PrefixSlots over the one host store), --prefix-split-last, MTP / prompt lookup per request, a
+  // client disconnect cancelling its request. `deps.engine` is not driven (only its properties are read).
+  Server(Deps deps, Options opts, BatchEngineIface* batch)
+      pre(batch != nullptr);
   ~Server();
 
   bool listen();
@@ -263,15 +263,15 @@ class Server {
     uint32_t open_calls = 0;   // the tool calls its open reasoning ended in (server/toolcall.h)
     double t_first_token = 0;
     double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
-    // The serial path's host stages (steady seconds, 0 on the scheduler path): generate() entered, the template
-    // rendered, the prompt tokenized, the previous request's request-end store waited for, the prefix session begun
-    // (restore + prefill).
-    double t_generate = 0, t_rendered = 0, t_encoded = 0, t_stored = 0, t_begun = 0;
-    PrefixSession::Report prefix;
-    int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
-    double t_granted = 0;  // the scheduler granted it a slot (steady seconds; 0 on the serial path or never granted)
-    uint64_t seq = 0;      // the scheduler's grant generation the request ran under (0 on the serial path)
+    // The host stages (steady seconds): the prompt's rendering begun, the template rendered, the prompt tokenized, the
+    // prefix session begun (restore + prefill).
+    double t_generate = 0, t_rendered = 0, t_encoded = 0, t_begun = 0;
+    PrefixReport prefix;
+    int slot = -1;         // the slot that served it (-1: never granted one)
+    double t_granted = 0;  // the scheduler granted it a slot (steady seconds; 0: never)
+    uint64_t seq = 0;      // the scheduler's grant generation the request ran under (0: never granted)
     SessionLookupCounts session_lookup;
+    std::string sampling;   // how its ids were chosen, for its line in the log
     // --metrics: the request's speculative iterations, their drafted ids and the drafts kept (its trace's decode span).
     uint32_t spec_rounds = 0, spec_drafted = 0, spec_accepted = 0;
     void spec_step(uint32_t drafted, uint32_t kept) {
@@ -299,27 +299,6 @@ class Server {
   struct MessagesReply;
   std::unique_ptr<Reply> make_reply(const Request& r);   // with the request's id (chatcmpl-, cmpl-, msg_)
 
-  // `gone` is the request's cancel signal - its client has hung up, or the server is stopping: checked before each of
-  // its images and their tower runs and before the prefill (ClientGone), at every snapshot point of the prompt pass
-  // (PrefixSession::begin's `cancelled`) and before every id (the request then stops as the scheduler's cancel does,
-  // its state kept for the prefix cache).
-  // A request with images comes with them encoded (`images`, prepare_images: before its turn), its prompt not rendered
-  // again.
-  struct Prepared {
-    std::string prompt;
-    ImagePrompt ip;
-    Outcome::Images times;
-  };
-  Outcome generate(const Request& r, const std::shared_ptr<SessionStore>& store,
-                   const std::function<void(const Delta&)>& emit,
-                   const std::function<bool()>& gone, Prepared* images = nullptr);
-  // The serial server's request with image parts, before it takes its turn: the prompt rendered and encoded, its
-  // images read, decoded and encoded (holding an image place). Throws BadRequest, Busy (every image place taken) and
-  // ClientGone as submit_batched does.
-  Prepared prepare_images(const Request& r, std::function_ref<bool()> gone);
-  // The serial engine's images of the request that just ended let go (its own turn, its request-end store done): they
-  // are not held until the next request.
-  void drop_media();
   // The request's prompt text; a format that builds it in pieces (Qwen4) also returns them in `pieces` (else empty: the
   // text is encoded whole), and its image parts' URLs in `images` in the order of their pads. Image parts are refused
   // (BadRequest) without a vision side.
@@ -337,7 +316,7 @@ class Server {
   ImagePrompt with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
                           const std::vector<VisionIface::Probe>& probes, std::function_ref<bool()> gone,
                           Outcome::Images& times);
-  // the scheduler path - submit (throws BadRequest, or Busy when the queue is full, or for an image request when every
+  // submit (throws BadRequest, or Busy when the queue is full, or for an image request when every
   // image place is taken, before its images are decoded), then wait for the request's deltas; `emit` returns false, or `gone` (asked during its images, and
   // polled while nothing arrives) true, when the client is gone (the request is then cancelled).
   struct BatchedRun;
@@ -350,17 +329,6 @@ class Server {
   // --request-timeout: the reply of a request whose time ran out before it started (in the queue, or reading its
   // images): no output, finish_reason "timeout", streamed or not.
   void late_reply(httplib::Response& response, const Request& parsed, double t_start);
-  void generate_tail(const Request& r, const std::string& prompt, uint32_t max_tokens,
-                     const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
-                     std::function_ref<bool()> gone);
-  // `queue`: refused (Full) when the queue is full; the reconfigure route waits its turn whatever the queue holds.
-  // `until` (steady seconds; 0: none): a request still waiting then leaves the queue (Late), its ticket skipped.
-  enum class Turn { Taken, Full, Late };
-  Turn acquire(uint64_t& ticket, bool queue = true, double until = 0);
-  void release();
-  // A turn taken with acquire(), given back once: by give_back(), else when its last owner goes.
-  struct HeldTurn;
-  void wait_stored();   // the previous streamed request's request-end store, done
   bool bind();
   enum class Route { Completions, Chat, Messages };
   void handle(const httplib::Request& request, httplib::Response& response, Route route);
@@ -379,15 +347,15 @@ class Server {
   void you_make_me_wanna_hiss(const httplib::Request& request, httplib::Response& response);
   void reconfigure(const httplib::Request& request, httplib::Response& response);
   void reset_to_load(const httplib::Request& request, httplib::Response& response);
-  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb, prefix-cache-disk-gb; with several requests
+  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb, prefix-cache-disk-gb,
   // prefill-chunk and spec-fixed-k), applied to opts_ or refused into `done`; the other keys stay in `settings`.
   void own_settings(nlohmann::json& settings, Reconfigured& done);
-  // A server of several requests: the scheduler (and the prefix cache per slot) over opts_; the restart after a
+  // The scheduler (and the prefix cache per slot) over opts_; the restart after a
   // control route stops it, puts the engine back to its loaded state and starts it again, the cache empty (`restart`:
   // a disk tier that cannot start again leaves it in RAM alone).
   void start_scheduler(bool restart);
   void restart_scheduler();
-  // A server of several requests: the control route's turn - the requests submitted before it finish, those after it
+  // The control route's turn - the requests submitted before it finish, those after it
   // wait for end_turn(). With `if_idle` it is not taken (false) while a request runs or another turn is held.
   bool batch_turn(bool if_idle);
   void end_turn();
@@ -436,13 +404,10 @@ class Server {
   // Structured output (server/structured_output.h): the request's grammar over its output (null: it asks for none),
   // compiled once a spec and kept; `prompt` says whether the output opens in the reasoning. Throws BadRequest.
   std::unique_ptr<grammar::Constraint> make_constraint(const Request& r, const std::string& prompt);
-  // Why the chat format refuses the request's structured output (a 400 before it runs); empty: it does not.
-  std::string structured_refusal(const Request& r) const;
   // The ids of the call the request's ToolOpener writes now (it is due); its markers from the answer start on banned.
   std::vector<uint32_t> tool_open_ids(TextRouter& text);
   // --session-record: the request's record on its own thread, after the response (beside log_request).
   void record_session(const Outcome& outcome);
-  void finish_request();   // the request-end snapshot, after the last frame
   bool stopping() const;   // stop() has begun: part of every request's cancel signal
 
   Deps deps_;

@@ -10,12 +10,15 @@
 //   reset() runs the clean session again.
 //   And a prompt pass with one crossing's word left out: the pass throws within its bound, every list is let go, and
 //   after reset() the same prompt gives the clean ids.
+//   And a throw inside the prompt walk with units in flight: the pass throws, both cards come to rest, the request is
+//   refused, and after reset() the same prompt gives the clean ids.
 //
 // argv: [1] the checkpoint. Exits 77 (SKIP) with fewer than two GPUs or without peer access both ways.
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -112,6 +115,32 @@ int main(int argc, char** argv) {
     CHECK(word_lost(n, pass));
     pass();
     CHECK(e.generate(8) == after);
+  }
+  // A throw inside the walk, a pair's first units in flight: between two units (an odd count), after card 0's part of
+  // a unit (an even one), and inside a part, where a kernel binary missing at its first use throws. The pass throws,
+  // both cards come to rest, the request is refused until reset(), and the same prompt then gives the clean ids.
+  for (const auto& [units, in_part] : {std::pair<uint32_t, bool>{3, false}, {40, false}, {5, true}}) {
+    e.reset();
+    e.throw_in_walk(units, in_part);
+    bool threw = false;
+    try {
+      e.prefill(p);
+    } catch (const std::runtime_error& ex) {
+      threw = std::string(ex.what()).find("throw_in_walk") != std::string::npos;
+    }
+    CHECK(threw);
+    CHECK(!e.prefill_in_flight());   // both cards came to rest: the lists in flight ended
+    bool failed = false;
+    try {
+      e.prefill(p);
+    } catch (const std::runtime_error& ex) {
+      failed = std::string(ex.what()).find("reset() first") != std::string::npos;
+    }
+    CHECK(failed);
+    pass();
+    CHECK(e.generate(8) == after);
+    std::printf("a throw %s the walk's part %u: reset() recovered, the clean run's ids again\n",
+                in_part ? "inside" : "before", units);
   }
   std::printf("tp_fail_test: OK\n");
   return 0;

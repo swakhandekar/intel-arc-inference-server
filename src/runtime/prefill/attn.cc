@@ -390,7 +390,7 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
   // kv8.cl's attn_prep_kv8 at PF = 1: grid (q-heads + kv-heads, C), no gate (null, as for
   // pf_attn_prep_q16), bf16 rotated q into pf_q, the int8 rows and scales.
   if (pages) {   // a slot's paged KV
-    launch_writer(cx, kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, false, mr)),
+    launch_writer(cx, kc(kernels::kv_paged(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, mr)),
                          "attn_prep_kv8"),
                   q_heads + kv_heads, C,
                   {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
@@ -398,7 +398,7 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
                   rpos);
     return;
   }
-  launch_writer(cx, kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, false, mr), "attn_prep_kv8"),
+  launch_writer(cx, kc(kernels::pf_attn_prep_kv8_variant(q_heads, kv_heads, mr), "attn_prep_kv8"),
                 q_heads + kv_heads, C,
                 {PtrArg(ctrl), PtrArg(qkv_partials), PtrArg(fa_small), PtrArg(rope), PtrArg(s.pf_q.ptr()),
                  PtrArg(nullptr), PtrArg(kv.k), PtrArg(kv.v), PtrArg(kv.ks), PtrArg(kv.vs)},

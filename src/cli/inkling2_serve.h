@@ -30,7 +30,7 @@
 //   - prompt lookup inside it (dflash_window(): the drafter's window): step_drafts_or_many verifies the
 //     matcher's drafts through the same verify rows (up to 7: Inkling's verify lists hold 8 rows, so no wide lookup
 //     verify), the drafter's draft pass skipped - its context projection runs on every commit, whoever proposed;
-//   - the prefix cache: the engine's snapshot calls (Engine::state_bytes ... set_block_hook), keyed by Inkling's own
+//   - the prefix cache: the engine's snapshot calls (Engine::state_bytes ... load_kv), keyed by Inkling's own
 //     root (kInkling2StoreKey, the int8 cache another key) and the drafter; head image: the prompt's last
 //     logits row and its first id, so a whole repeated prompt is restored with nothing to prefill.
 #include <algorithm>
@@ -111,20 +111,6 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     else
       prefill_end(eng.prefill(ids, chunk_));
   }
-  void prefill_part(const std::vector<uint32_t>& ids) override {
-    if constexpr (requires { eng.set_prefill_part(true); }) {
-      eng.set_prefill_part(true);
-      try {
-        prefill(ids);
-      } catch (...) {
-        eng.set_prefill_part(false);
-        throw;
-      }
-      eng.set_prefill_part(false);
-    } else {
-      prefill(ids);
-    }
-  }
   // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several requests' chunks as
   // one pass (Engine::prefill_runs) between them; `first` the head's id.
   void prefill_begin() {
@@ -172,9 +158,13 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   }
 
   uint32_t max_len() override { return eng.max_len(); }
+  bool state_lost() override {
+    if constexpr (requires { eng.state_lost(0u); }) return eng.state_lost(0);   // the two-card engines, one request
+    else return false;
+  }
   uint32_t pos() override { return pending_ ? pending_pos_ + pending_j_ + 1 : eng.position(); }
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
-    if (pending_) return std::nullopt;
+    if (pending_) return pending_next_;
     settle_first(sampling);
     return next_;
   }
@@ -239,6 +229,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     row_ = Row::Settled;
   }
 
+  bool has_pending() const { return pending_; }   // a run's commit is deferred
   void flush_commit() {
     if (!pending_) return;
     const common::RoundCommit commit_part;
@@ -278,6 +269,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
 
   // prompt lookup inside the drafter.
   uint32_t dflash_window() override { return lookup_ && k_ > 0 ? kLookupWindow : 0; }
+  uint32_t drafter_ring() override { return k_ > 0 ? kLookupWindow : 0; }
   std::vector<uint32_t> step_drafts_or_many(const server::Sampling& sampling, uint32_t k_draft,
                                             const Proposer& propose) override {
     flush_commit();
@@ -321,9 +313,14 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     eng.save_kv(b, e, host);
   }
   void load_kv(uint32_t b, uint32_t e, const void* host) override { eng.load_kv(b, e, host); }
-  void set_block_hook(BlockHook hook) override { eng.set_block_hook(std::move(hook)); }
-  // the prompt's last logits row (fp32, the live vocabulary, softcapped) and its first id, read in the
-  // prompt-end hook (the engine's prefill has chosen it).
+  bool snap_beside(bool on) override {
+    eng.snap_beside(on);
+    return true;
+  }
+  void snap_beside_wait() override { eng.snap_beside_wait(); }
+  bool snap_beside_done() override { return eng.snap_beside_done(); }
+  // the prompt's last logits row (fp32, the live vocabulary, softcapped) and its first id, read once
+  // the prefill that ends the prompt has chosen it.
   size_t head_bytes() override { return size_t(vocab_used_) * sizeof(float) + sizeof(uint32_t); }
   void save_head(void* host) override {
     auto* h = static_cast<std::byte*>(host);
@@ -494,14 +491,12 @@ struct Inkling2EngineAdapterT : server::EngineIface {
           eng.read_logits(r, {row, vocab_used_});
           return static_cast<const float*>(row);
         };
-        const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
-        a = server::accept_sampled(*top, drafts.data(), k, vocab_used_, sampling, noise(n), history, whole);
+        a = server::accept_sampled(*top, drafts.data(), k, vocab_used_, sampling, noise(n), rows, whole);
       } else {
         for (uint32_t r = 0; r <= k; ++r)
           eng.read_logits(r, {spec_logits_.data() + size_t(r) * vocab_used_, vocab_used_});
-        const auto history = sampling.seen ? std::span<const uint32_t>(rows) : std::span<const uint32_t>{};
         a = server::accept_sampled(spec_logits_.data(), drafts.data(), k, vocab_used_, vocab_used_, sampling, noise(n),
-                                   history);
+                                   rows);
       }
     }
     rt_.checked();

@@ -11,6 +11,7 @@
 #include "loader/loader.h"
 #include "model/model_desc.h"
 #include "runtime/buffer_sizes.h"
+#include "runtime/capture.h"
 #include "runtime/gemv_kind.h"
 #include "runtime/prefill/fp32_operands.h"
 #include "runtime/verify_attn.h"
@@ -223,6 +224,9 @@ Names decode_names(bool mrope) {
           out.insert(kernels::gdn_step_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
         for (uint32_t M = 2; M <= kTpDraftRows; ++M) draft(out, folded, h, kv8, rank, M, true, true);
       }
+  // the row lists of draft trees, in a build that has them
+  for (bool kv8 : {false, true})
+    if (rows_trees_built(folded, kv8)) out.insert_range(rows_tree_names(folded, kv8));
   return out;
 }
 
@@ -270,7 +274,7 @@ Names prefill_names(bool mrope) {
   out.insert(span_fold(kernels::pf_flash_attn_split_variant(q, kv)));
   out.insert(span_fold(kernels::pf_flash_merge_variant(q, kv)));
   out.insert(kernels::pf_attn_variant(q, kv));
-  out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, false, mrope));
+  out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, mrope));
   out.insert(span_fold(kernels::pf_flash_attn_kv8_split_variant(q, kv)));
   out.insert(span_fold(kernels::pf_flash_attn_kv8_raw_split_variant(q, kv)));
   out.insert(kernels::pf_attn_prep_kv8_i8s_variant(q, kv, mrope));
@@ -287,7 +291,7 @@ Names prefill_names(bool mrope) {
   // a TpEngine with sequence slots: the writers and flash forms over a slot's KV pages (attn.h's paged twins), the
   // head's writers too.
   for (const std::string& n : {kernels::pf_attn_prep_q16_variant(q, kv, mrope),
-                               kernels::pf_attn_prep_kv8_variant(q, kv, false, mrope),
+                               kernels::pf_attn_prep_kv8_variant(q, kv, mrope),
                                kernels::pf_attn_prep_kv8_i8s_variant(q, kv, mrope),
                                kernels::pf_attn_prep_q16_variant(h.fa_q_heads, h.fa_kv_heads),
                                kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads)})

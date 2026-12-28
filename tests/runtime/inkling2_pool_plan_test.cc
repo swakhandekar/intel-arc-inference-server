@@ -272,7 +272,7 @@ int main(int argc, char** argv) {
             });
             CHECK(full ? !why.empty() : why.empty());
           }
-          // tp N 1..8
+          // tp N 1..16
           for (uint32_t n = 1; n <= ri::kMaxTpSeqs; ++n) {
             if (drafter == 2 && n > 1) continue;
             ++combos;
@@ -324,9 +324,9 @@ int main(int argc, char** argv) {
   CHECK(refusal([] { cli::inkling2::check_seqs("1", 8, "auto"); }).empty());
   CHECK(!refusal([] { cli::inkling2::check_seqs("replica", 17, "auto"); }).empty());
   CHECK(refusal([] { cli::inkling2::check_seqs("replica", 16, "dflash"); }).empty());
-  CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 9, "auto"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 8, "off"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 8, "dflash"); }).empty());   // the drafter's two groups
+  CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 17, "auto"); }).empty());
+  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 16, "off"); }).empty());
+  CHECK(refusal([] { cli::inkling2::check_seqs("tp", 16, "dflash"); }).empty());
   CHECK(refusal([] { cli::inkling2::check_seqs("1", 1, "mtp"); }).empty());
   CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 2, "mtp"); }).empty());
   std::printf("one card N 4: %u pages bf16 / %u int8, N 8: %u / %u; tp N 4: %u / %u, N 8: %u / %u (l0, DFlash 2)\n",

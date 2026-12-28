@@ -27,6 +27,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
@@ -84,7 +85,7 @@ server::Sampling g_defaults;   // from the vendored generation_config.json, read
 
 struct Fixture {
   explicit Fixture(bool kolibri = true) : Fixture(make_options(kolibri)) {}
-  explicit Fixture(server::Options o) : options(std::move(o)), server({tok, tmpl, engine}, options) {
+  explicit Fixture(server::Options o) : options(std::move(o)), server({tok, tmpl, engine}, options, &slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
@@ -118,6 +119,7 @@ struct Fixture {
   MockTok tok;
   KolibriTemplate tmpl;
   RecordingEngine engine;
+  EngineSlots slots{engine};
   server::Options options;
   server::Server server;
 };

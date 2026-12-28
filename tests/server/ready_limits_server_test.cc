@@ -1,11 +1,11 @@
-// What a Kubernetes deployment reads from b70-serve, over HTTP on mock engines, on the serial server (one engine) and
+// What a Kubernetes deployment reads from b70-serve, over HTTP on mock engines, on the one-request server (one engine) and
 // on the scheduler path (server::Scheduler over a cli::ReplicaEngine of two mock cards):
 //   - GET /ready: 503 {"status":"loading"} from the LoadingListener, 200 once the Server has the port, 503
 //     {"status":"full"} while the queue would refuse the next request (GET /health stays 200 then);
 //   - --max-queued-requests: the request above the limit gets 429 with Retry-After, an OpenAI error on the OpenAI
 //     routes and a rate_limit_error on /v1/messages;
 //   - --request-timeout: a request cut by it ends with its partial output and finish_reason "timeout" (the Messages
-//     API's stop_reason max_tokens), streamed and not, and one whose time runs out in the serial queue leaves it with
+//     API's stop_reason max_tokens), streamed and not, and one whose time runs out in the one-request server's queue leaves it with
 //     no output while the request ahead still runs (the next request still gets its turn);
 //   - a request whose client hangs up while it waits in the queue (streamed and not, on both APIs, with and without
 //     --request-timeout): the next request still gets its turn.
@@ -25,6 +25,7 @@
 #include "check.h"
 #include "cli/replica_engine.h"
 #include "server/anthropic.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 
@@ -41,7 +42,7 @@ struct Card : StateMockEngine {
   }
 };
 
-// One server over a mock: the serial one (MockEngine) or, `replica`, the scheduler over two Cards (two slots).
+// One server over a mock: the one-request one (MockEngine) or, `replica`, the scheduler over two Cards (two slots).
 struct Fixture {
   Fixture(bool replica, size_t queue, bool limited, double timeout_s) {
     for (Card* c : {&c0, &c1})
@@ -59,7 +60,7 @@ struct Fixture {
                                                    true);
       server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, batch.get());
     } else {
-      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options);
+      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, &slots);
     }
     CHECK(server->start());
   }
@@ -89,6 +90,7 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
+  EngineSlots slots{engine};
   Card c0, c1;
   server::Options options;
   std::unique_ptr<cli::ReplicaEngine> batch;
@@ -284,7 +286,7 @@ void case_timeout(bool replica) {
   CHECK(!m.content.empty());
 }
 
-// The serial queue: a request whose time runs out while it waits leaves the queue at once with no output (streamed and
+// The one-request server's queue: a request whose time runs out while it waits leaves the queue at once with no output (streamed and
 // not), while the request ahead of it still runs; the request after them gets its turn.
 void case_timeout_in_queue() {
   Fixture f(false, 4, false, 0.3);

@@ -23,6 +23,7 @@
 #include "l0/error.h"
 #include "loader/qwen4exp_layout.h"
 #include "runtime/control.h"
+#include "runtime/prefill/gdn.h"
 #include "runtime/prefill/gemm.h"
 #include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/int8.h"
@@ -30,6 +31,7 @@
 #include "runtime/prefill/tp_i8_sums.h"
 #include "runtime/qwen4exp/qwen4exp_prefill_gdn.h"
 #include "runtime/tap_drafter.h"
+#include "runtime/tp_protocol.h"
 
 // qwen4exp_prefill.cc - Qwen3.8-Flash-Next's prefill chunk on one device (qwen4exp_prefill.h has the walk in one
 // table). Every binding site names the kernel it honours; argument orders are each __kernel's, in
@@ -420,7 +422,7 @@ class Walk {
     const size_t want =
         prefill_device_launches(c_, model::Q4Placement::one(c_), 0, pos_, C_, false, false, false) + packed_launches() +
         (mtp_ ? mtp_prefill_launches(d_, pos_, C_) : 0) + taps_here() + tp_i8_sum_launches(d_, C_) +
-        rot_split_launches() -
+        rot_split_launches() - rot_gather_launches() -
         resident_launches();
     require(unit_ == tp_->units && n_ == want, "card " + std::to_string(tp_->rank) + "'s chunk at " +
                                                    std::to_string(pos_) + " appended " + std::to_string(n_) +
@@ -435,6 +437,18 @@ class Walk {
   size_t rot_split_launches() const {
     size_t n = 0;
     for (uint32_t l = 0; rot_split_ && l < d_.layers; ++l) n += d_.forms.int3(l) ? 1 : 0;
+    return n;
+  }
+  // the bf16 pass's routed gather that rotates the rows it copies (an int3 layer's), where the build holds one: it reads
+  // x itself, one launch for q4_rot_x and the gather. Empty: the two launches
+  std::string rot_gather() const {
+    const std::string v = kq::pf_moe_variant(sh()) + "_ROT";
+    return !kq::pf_moe_i8(c_) && std::filesystem::exists(kernels::path(v)) ? v : "";
+  }
+  size_t rot_gather_launches() const {
+    size_t n = 0;
+    if (!rot_gather().empty())
+      for (uint32_t l = 0; l < d_.layers; ++l) n += d_.forms.int3(l) ? 1 : 0;
     return n;
   }
   // the slab launches the slabs made at load (the mixers', the hyper-connections') take out of the planned count
@@ -1213,6 +1227,7 @@ class Walk {
     gb.k_heads = c_.gdn_k_heads;
     gb.v_heads = c_.gdn_v_heads;
     gb.gate_silu = c_.gate_silu;
+    gb.intra = prefill::gdn_intra_variant(c_, had);
     gb.qkvz_bf16 = zb;
     gb.ab_pitch = kq::kPfAbPitch;
     gb.state = static_cast<float*>(b().gdn_state_layer(l));
@@ -1507,8 +1522,8 @@ class Walk {
   };
   RotMail rot_mail(MoePart part) const {
     if (part == MoePart::Up) return {"_PARTS", 1, kept(pf_rot_keep(c_, R_).send), 0};
-    if (part == MoePart::Down) return {"_PARTS", kq::kRotTpGroups, nullptr, tp_->spin_limit};
-    return {"", kq::kRotTpGroups, tp_->peer_rot_box, tp_->spin_limit};
+    if (part == MoePart::Down) return {"_PARTS", kq::kRotTpGroups, nullptr, tp::spin_rounds(tp::Wait::Rotation, tp_->spin_limit)};
+    return {"", kq::kRotTpGroups, tp_->peer_rot_box, tp::spin_rounds(tp::Wait::Rotation, tp_->spin_limit)};
   }
   // An int3 layer's SwiGLU rows rotated in place: q4_rot_h(h, hdr, peer_box, box, state, spin_limit, rank, 0) - grid
   // (3, the routed rows' bound): the routed rows (hdr[1] of them), the block across the cut through the chunk's mailbox
@@ -1633,7 +1648,8 @@ class Walk {
       }
     } else if (!aix) {
       const void* gx_in = x_();
-      if (x3) {   // q4_rot_x(x, x_rot) - grid (hidden / 128, C)
+      const std::string rv = x3 ? rot_gather() : "";
+      if (x3 && rv.empty()) {   // q4_rot_x(x, x_rot) - grid (hidden / 128, C)
         require(s_.partials.size() >= size_t(C_) * d_.hidden * 2, "the rotated x rows do not fit the partials");
         launch(kc_(kq::rot_x_variant(sh()), "q4_rot_x"), d_.hidden / kq::kRotBlock, C_, 1,
                {PtrArg(x_()), PtrArg(s_.partials.ptr())});
@@ -1641,7 +1657,7 @@ class Walk {
       }
       // q4_pf_gather_routed(x, hdr, row_tok, xg) - grid (tmax x TM); the int4 shared expert's gate||up reads its
       // rows from x itself (the _SHX binaries), so the gather writes the routed rows only
-      launch(kc_(v, "q4_pf_gather_routed"), tmax * kPfTm, 1, 1,
+      launch(kc_(rv.empty() ? v : rv, "q4_pf_gather_routed"), tmax * kPfTm, 1, 1,
              {PtrArg(gx_in), PtrArg(s_.hdr.ptr()), PtrArg(s_.row_tok.ptr()), PtrArg(s_.xg.ptr())});
     }
     prefill::profile_wait(cx_, Phase::kMoeGather);
@@ -2898,8 +2914,6 @@ void Q4LendState::fill() {
   if (copies.empty() || filling_ || level_ == 4) return;
   next_ = pub_ = 0;
   head_ = inflight_ = 0;
-  append_batch();
-  if (next_ < copies.size()) append_batch();
   filling_ = true;
 }
 void Q4LendState::fill_now() {
@@ -2910,11 +2924,15 @@ void Q4LendState::fill_now() {
   set_level(4);
 }
 bool Q4LendState::ready() const {
-  return (filling_ && inflight_ > 0 && ev->signalled(head_)) || (ret_ && ret_->due());
+  return (filling_ && (inflight_ == 0 || ev->signalled(head_))) || (ret_ && ret_->due());
 }
 bool Q4LendState::lend() {
   const bool landed = ret_ && land(ret_->poll());   // the segments whose copies have all landed: their rows in
   const size_t was = pub_;
+  if (filling_ && inflight_ == 0) {   // a fill's first batches
+    append_batch();
+    if (next_ < copies.size()) append_batch();
+  }
   while (filling_ && inflight_ > 0 && ev->signalled(head_)) {   // each landed batch: its rows in, the next on the list
     pub_ = end_[head_];
     head_ = (head_ + 1) % 2;

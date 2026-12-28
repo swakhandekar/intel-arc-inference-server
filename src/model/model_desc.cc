@@ -229,6 +229,7 @@ ModelDesc make_qwen38() {
   d.intermediate = 17408;
   d.doc_w = 15.519e9;   // docs/03-models.md
   d.vocab_used = Qwen35::kVocabUsed;
+  d.gdn_intra_i8 = true;
   finish(d, kQwen38Tuning);
   return d;
 }
@@ -254,6 +255,7 @@ ModelDesc make_tp_card(const ModelDesc& one, TpCrossing c) {
   d.intermediate = one.intermediate / kTpSize;
   d.doc_w = 0;
   d.vocab_used = one.vocab_used;   // the global count; each card's argmax masks its own half (runtime/tp_*)
+  d.gdn_intra_i8 = one.gdn_intra_i8;
   TableTuning t = kQwen38Tuning;
   if (c == TpCrossing::Slices) {
     t.out_proj.S /= kTpSize;

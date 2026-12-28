@@ -23,7 +23,7 @@
 // The engine's interface (what this calls; the engines above and the test's fake):
 //   reset, prefill(ids), ingest(ids), generate(1), pos, max_len, kBlock, kMaxDraft,
 //   state_bytes, kv_bytes(n), kv_cache, save_state, load_state, save_kv, load_kv,
-//   set_block_hook, pending, set_token(id), read_logits_into(host, rows),
+//   pending, set_token(id), read_logits_into(host, rows),
 //   read_draft_logits_into(host, i), host_rows(floats), mtp, max_verify_k, draft(k, pick),
 //   draft_ids, verify(k), verify_ids, commit(j, t), set_draft_input(i, id); max_draft, draft_tap(k, T,
 //   seed), tap_samples, drafter_key.
@@ -270,20 +270,6 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.prefill(ids);
     prefill_end();
   }
-  void prefill_part(const std::vector<uint32_t>& ids) override {
-    if constexpr (requires { eng.set_prefill_part(true); }) {
-      eng.set_prefill_part(true);
-      try {
-        prefill(ids);
-      } catch (...) {
-        eng.set_prefill_part(false);
-        throw;
-      }
-      eng.set_prefill_part(false);
-    } else {
-      prefill(ids);
-    }
-  }
   // prefill()'s bookkeeping around the engine's prompt pass, apart: cli::SlotsEngine runs several slots' chunks in
   // one call (TpEngine::prefill_runs) between them.
   void prefill_begin() { begin_request(); }
@@ -296,6 +282,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
 
   // A new request (prefill(), or load_head() in its place): the previous one's summary lines, the counters reset.
   void begin_request() {
+    image_at_ = UINT32_MAX;
     key_set = false;   // a new request: its first sampled step takes its key (EngineAdapter's rule)
     if (gen_tokens_ > 0) {
       const double ms =
@@ -356,11 +343,15 @@ struct PipelineEngineAdapterT : server::EngineIface {
   }
 
   uint32_t max_len() override { return eng.max_len(); }
+  bool state_lost() override {
+    if constexpr (requires { eng.state_lost(0u); }) return eng.state_lost(0);   // the engine's one request
+    else return false;
+  }
   uint32_t pos() override { return pending_ ? pending_pos_ + pending_j_ + 1 : eng.pos(); }
-  // EngineAdapter::pending_id - with no deferred commit, the engine's pending id (what step() and every
+  // EngineAdapter::pending_id - a deferred run's next id, else the engine's pending id (what step() and every
   // iteration below return first); a sampled request's first id is drawn here, as the call would draw it.
   std::optional<uint32_t> pending_id(const server::Sampling& sampling) override {
-    if (pending_) return std::nullopt;
+    if (pending_) return pending_next_;
     sample_first(sampling);
     return eng.pending();
   }
@@ -375,7 +366,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if (std::ranges::find(*masked.banned, id) == masked.banned->end()) return;
     const uint32_t row = pending_ ? pending_j_ : row_;
     const float* p = rows_ + size_t(Engine::kMaxDraft) * V_;   // load_head's row
-    if (!(first_ && first_host_)) {
+    if (pending_ || image_at_ != pos()) {
       eng.read_logits_into(rows_, row + 1);
       p = rows_ + size_t(row) * V_;
     }
@@ -623,6 +614,10 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if constexpr (HasDrafterWindow<Engine>::value) return dflash_lookup_ ? eng.drafter_window() : 0;
     return 0;
   }
+  uint32_t drafter_ring() override {
+    if constexpr (HasDrafterWindow<Engine>::value) return eng.drafter_window();
+    return 0;
+  }
   std::vector<uint32_t> step_drafts_or_many(const server::Sampling& sampling, uint32_t k_dflash,
                                             const Proposer& propose) override {
     if constexpr (HasDrafterWindow<Engine>::value && kTap) {
@@ -804,6 +799,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
   }
 
+  bool has_pending() const { return pending_; }   // a run's commit is deferred
   // `defer` (an engine with HasDeferredCommit): the drafter's projection stays pending for the next submit.
   void flush_commit(bool defer = false) {
     if (!pending_) return;
@@ -873,6 +869,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     std::memcpy(&id, h + size_t(V_) * sizeof(float), sizeof(uint32_t));
     eng.set_token(id);
     first_ = first_host_ = true;
+    image_at_ = pos();
     gen_start_ = std::chrono::steady_clock::now();
   }
   void save_kv(uint32_t b, uint32_t e, void* host) override {
@@ -880,7 +877,12 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.save_kv(b, e, host);
   }
   void load_kv(uint32_t b, uint32_t e, const void* host) override { eng.load_kv(b, e, host); }
-  void set_block_hook(BlockHook hook) override { eng.set_block_hook(std::move(hook)); }
+  bool snap_beside(bool on) override {
+    eng.snap_beside(on);
+    return true;
+  }
+  void snap_beside_wait() override { eng.snap_beside_wait(); }
+  bool snap_beside_done() override { return eng.snap_beside_done(); }
   void ingest(const std::vector<uint32_t>& ids) override {
     key_set = false;
     flush_commit();
@@ -930,6 +932,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   bool key_set = false;
   bool first_ = false;   // the pending id is still the prompt pass's argmax
   bool first_host_ = false;   // that row is in the sample row of rows_ (load_head)
+  uint32_t image_at_ = UINT32_MAX;   // ... for the id pending at this position, drawn from it or not (redraw_banned)
   uint32_t gen_tokens_ = 0;
   std::chrono::steady_clock::time_point gen_start_{};
   uint32_t k_ = 0;

@@ -133,12 +133,13 @@ int main() {
     CHECK_EQ(hw.card_bytes, 32500000000ull);
   }
 
-  // 7. Three cards without any bidirectional P2P pair refuse cleanly; >4 refuses naming ZE_AFFINITY_MASK.
+  // 7. Three cards without any bidirectional P2P pair are one usable card; >4 refuses naming ZE_AFFINITY_MASK.
   {
     const auto gpus3 = std::vector<l0::GpuInfo>(3, make_b70());
     std::vector<std::vector<bool>> peer3(3, std::vector<bool>(3, false));
     peer3[0][1] = true;   // one-way only
-    CHECK(says([&] { (void)cli::check_hardware(gpus3, peer3, {}); }, "three GPUs visible but no two"));
+    const auto hw = cli::check_hardware(gpus3, peer3, {});
+    CHECK(hw.cards == 1 && hw.pairs.empty() && hw.no_peer.find("no two of the three visible cards can access") == 0);
     const auto gpus5 = std::vector<l0::GpuInfo>(5, make_b70());
     CHECK(says([&] { (void)cli::check_hardware(gpus5, true); }, "ZE_AFFINITY_MASK"));
   }

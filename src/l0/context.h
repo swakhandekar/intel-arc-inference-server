@@ -2,6 +2,8 @@
 #include <level_zero/ze_api.h>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -9,6 +11,7 @@
 #include "l0/gpu_info.h"
 
 namespace l0 {
+class Module;
 // A copy-only engine: its queue group (COPY without COMPUTE) and the engine's index in the group.
 struct CopyEngine {
   uint32_t ordinal;
@@ -86,6 +89,10 @@ class Context {
   // results). Fixed in 26.48; drop this when that is the runtime the engine asks for.
   void reserve_scratch(const std::string& kernel_dir);
   static constexpr uint32_t kScratchReserve = 16384;   // bytes a thread: no built kernel needs more (scratch_size_test)
+  // The device binary at `bin_path` on this device, loaded once and shared by everything that holds it: the kernels of a
+  // command list are its own, the code they run is not. Freed with its last holder, which the context outlives. Any
+  // thread.
+  std::shared_ptr<Module> module(const std::string& bin_path);
 
  private:
   ze_driver_handle_t driver_ = nullptr;
@@ -95,5 +102,7 @@ class Context {
   ze_device_compute_properties_t compute_{};
   bool owns_ = true;   // false for a view: the primary destroys the context
   std::once_flag scratch_reserved_;
+  std::mutex modules_mu_;
+  std::map<std::string, std::weak_ptr<Module>> modules_;   // by path
 };
 }  // namespace l0

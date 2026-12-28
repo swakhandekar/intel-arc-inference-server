@@ -1,7 +1,8 @@
 // the --parallel flag (cli/pipeline_args.h) on the host - the parse and every refusal that needs no device. The CLI's
 // own registrations (cli_reject_pipeline_*, cli_reject_serve_pp_*) drive the shipped binaries; this is the same logic
 // without them. The served name (cli/served_name.h), the --spec rule (cli/spec_args.h) and the hardware gate's rule
-// (cli/hardware_check.h, on made-up driver reports) are checked here too.
+// (cli/hardware_check.h, on made-up driver reports) are checked here too, and --parallel auto's choice for every model
+// (cli/parallel_auto.h).
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
@@ -9,6 +10,7 @@
 
 #include "check.h"
 #include "cli/hardware_check.h"
+#include "cli/parallel_auto.h"
 #include "cli/pipeline_args.h"
 #include "cli/served_name.h"
 #include "cli/spec_args.h"
@@ -135,7 +137,10 @@ void check_hardware_rule() {
   smaller_b65.memory_bytes = 31900000000ull;
   hw = cli::check_hardware({b65, smaller_b65}, true);
   CHECK(hw.cards == 2 && hw.card_bytes == 31900000000ull && !hw.experimental);
-  CHECK(says([&] { cli::check_hardware({b65, b65}, false); }, "cannot access each other's memory"));
+  hw = cli::check_hardware({b65, b65}, false);   // no peer access: one card, with the reason
+  CHECK(hw.cards == 1 && hw.visible == 2 && hw.pairs.empty() && hw.card_bytes == 32000000000ull);
+  CHECK(hw.no_peer.find("the two visible cards cannot access each other's memory") == 0);
+  CHECK(cli::check_hardware({b65, b65}, true).no_peer.empty() && cli::check_hardware({b65}, false).no_peer.empty());
   CHECK(says([&] { cli::check_hardware({b70(), b65}, false); },
              "Intel Arc Pro B70 with an Intel Arc Pro B65: use one visible card"));
   CHECK(says([&] { cli::check_hardware({b65, b70()}, true); },
@@ -148,7 +153,6 @@ void check_hardware_rule() {
   hw = cli::check_hardware({b70(), b70(), b70(), b70()}, true);
   CHECK(hw.cards == 4u && hw.visible == 4u && hw.pairs.size() == 2);
   CHECK(says([&] { cli::check_hardware({b70(), b70(), b70(), b70(), b70()}, true); }, "5 GPUs visible"));
-  CHECK(says([&] { cli::check_hardware({b70(), b70()}, false); }, "cannot access each other's memory"));
   l0::GpuInfo g = b70();
   g.vendor_id = 0x10DE;
   CHECK(says([&] { cli::check_hardware({g}, false); }, "is not an Intel GPU (vendor 0x10DE)"));
@@ -177,8 +181,7 @@ void check_hardware_rule() {
 }
 }  // namespace
 
-// --max-num-seqs: tp 1..8 (one pool over both cards), replica 2..16 (2 unasked); auto with N > 1
-// is tp on two cards and one card's slots on one.
+// --max-num-seqs: tp 1..16 (one pool over both cards), replica 2..16 (2 unasked).
 void check_max_num_seqs() {
   cli::PipelineArgs a;
   CHECK_EQ(cli::check_max_num_seqs(a, 1, false), 1u);
@@ -186,73 +189,81 @@ void check_max_num_seqs() {
   cli::PipelineArgs tp;
   cli::parse_parallel("tp", tp);
   CHECK_EQ(cli::check_max_num_seqs(tp, 1, true), 1u);
-  for (uint32_t n = 2; n <= 8; ++n) CHECK_EQ(cli::check_max_num_seqs(tp, n, true), n);
-  CHECK(says([&] { cli::check_max_num_seqs(tp, 9, true); }, "--parallel tp runs at most 8 requests at once"));
-  {   // resolved after the hardware gate: tp stays tp
-    cli::PipelineArgs t;
-    cli::parse_parallel("tp", t);
-    cli::resolve_max_num_seqs(t, 8, 2);
-    CHECK(t.tp());
-  }
+  for (uint32_t n = 2; n <= 16; ++n) CHECK_EQ(cli::check_max_num_seqs(tp, n, true), n);
+  CHECK(says([&] { cli::check_max_num_seqs(tp, 17, true); }, "--parallel tp runs at most 16 requests at once"));
   cli::PipelineArgs rep;
   cli::parse_parallel("replica", rep);
   CHECK_EQ(cli::check_max_num_seqs(rep, 1, false), 2u);
   CHECK_EQ(cli::check_max_num_seqs(rep, 16, true), 16u);
   CHECK(says([&] { cli::check_max_num_seqs(rep, 17, true); }, "two cards run at most 16 requests"));
   CHECK(says([&] { cli::check_max_num_seqs(rep, 1, true); }, "--parallel replica runs a request on each card"));
-  // After the hardware gate.
-  cli::PipelineArgs two;
-  cli::resolve_max_num_seqs(two, 8, 2);
-  CHECK(two.tp());
-  cli::PipelineArgs one;
-  cli::resolve_max_num_seqs(one, 8, 1);
-  CHECK(one.mode == cli::Parallel::One);
-  cli::PipelineArgs auto1;
-  cli::resolve_max_num_seqs(auto1, 1, 2);   // N = 1: --parallel auto's own choice later
-  CHECK(auto1.mode == cli::Parallel::Auto);
-  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 1); }, "one card runs at most 8 requests"));
-  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 2); },
-             "--parallel tp runs at most 8 requests at once; --parallel replica (a model copy on each card) runs up to 16"));
-  CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("1", x); cli::resolve_max_num_seqs(x, 9, 2); },
-             "--parallel replica runs up to 16 on two"));
-  // Four cards: two pairs. auto with N > 1 is two tp pairs; replica-tp takes 1 to 16; the pair modes need four cards.
+  // After the hardware gate, the mode settled.
+  const auto limit = [](cli::Parallel mode, uint32_t n, uint32_t cards) {
+    return [=] {
+      cli::PipelineArgs x;
+      x.mode = mode;
+      cli::check_slot_limit(x, n, cards);
+    };
+  };
+  limit(cli::Parallel::Tp, 16, 2)();
+  limit(cli::Parallel::One, 8, 1)();
+  CHECK(says(limit(cli::Parallel::One, 9, 1), "one card runs at most 8 requests"));
+  CHECK(says(limit(cli::Parallel::Tp, 17, 2), "--parallel tp runs at most 16 requests at once"));
+  CHECK(says(limit(cli::Parallel::One, 9, 2), "--parallel tp runs up to 16 on two, replica 16"));
+  // Four cards: two pairs; replica-tp takes 1 to 32 and needs four cards.
   CHECK_EQ(cli::pair_count(4), 2u);
   CHECK_EQ(cli::pair_count(2), 1u);
   CHECK_EQ(cli::per_pair_requests(7, 2), 4u);
-  cli::PipelineArgs four;
-  cli::resolve_max_num_seqs(four, 8, 4);
-  CHECK(four.mode == cli::Parallel::ReplicaTp && four.pairs() && !four.replica());
-  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 17, 4); }, "replica-tp runs at most 16"));
-  cli::PipelineArgs four1;
-  cli::resolve_max_num_seqs(four1, 1, 4);   // one request: auto's own choice, the second pair idle
-  CHECK(four1.mode == cli::Parallel::Auto);
+  CHECK(says(limit(cli::Parallel::ReplicaTp, 33, 4), "replica-tp runs at most 32"));
   cli::PipelineArgs rtp;
   cli::parse_parallel("replica-tp", rtp);
-  CHECK(rtp.mode == cli::Parallel::ReplicaTp && rtp.pairs() && rtp.given());
+  CHECK(rtp.mode == cli::Parallel::ReplicaTp && rtp.pairs() && rtp.given() && !rtp.replica());
   CHECK_EQ(cli::check_max_num_seqs(rtp, 1, true), 1u);
-  CHECK_EQ(cli::check_max_num_seqs(rtp, 16, true), 16u);
-  CHECK(says([&] { cli::check_max_num_seqs(rtp, 17, true); }, "replica-tp runs at most 16 requests"));
+  CHECK_EQ(cli::check_max_num_seqs(rtp, 32, true), 32u);
+  CHECK(says([&] { cli::check_max_num_seqs(rtp, 33, true); }, "replica-tp runs at most 32 requests"));
   CHECK(says([] { cli::require_four_devices_for_pairs(2); }, "needs four GPUs; 2 usable"));
   cli::require_four_devices_for_pairs(4);
   CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("replica-x", x); }, "auto, 1, tp, replica or replica-tp"));
-  // Every N a four-card server can be asked for: auto resolves to two tp pairs (N > 1) or stays auto (N = 1), no N up
-  // to 16 is refused, 17 is, and a pair never gets more than kTpSlots requests.
+  // No N up to 16 is refused on four cards, and a pair never gets more than kTpSlots requests.
   for (uint32_t n = 1; n <= 2 * cli::kTpSlots; ++n) {
-    cli::PipelineArgs x;
-    cli::resolve_max_num_seqs(x, n, 4);
-    CHECK(x.mode == (n == 1 ? cli::Parallel::Auto : cli::Parallel::ReplicaTp));
     CHECK(cli::per_pair_requests(n, cli::pair_count(4)) <= cli::kTpSlots);
-    cli::PipelineArgs y;
-    cli::parse_parallel("replica-tp", y);
-    CHECK_EQ(cli::check_max_num_seqs(y, n, true), n);
-    cli::PipelineArgs z;
-    cli::parse_parallel("tp", z);   // one pair, the other idle
-    cli::resolve_max_num_seqs(z, std::min(n, cli::kTpSlots), 4);
-    CHECK(z.tp());
+    limit(cli::Parallel::ReplicaTp, n, 4)();
+    CHECK_EQ(cli::check_max_num_seqs(rtp, n, true), n);
   }
   // Qwen3.8 has sequence slots - several requests a card.
   CHECK(cli::slots_architecture("Qwen3_5ForConditionalGeneration"));
   CHECK(!cli::slots_architecture("LlamaForCausalLM"));
+}
+
+// --parallel auto over every model, card count and number of requests. The prompt pass and the asked context are no inputs:
+// the mode is the same with l0 and l0-int8, at --max-len auto and any length.
+void check_auto() {
+  using cli::Parallel;
+  struct Want {
+    const cli::ParallelModel& model;
+    Parallel two, four_one, four_two, four_many;   // two cards with any requests; four with 1, 2 and 8 or 16
+  };
+  constexpr Parallel One = Parallel::One, Tp = Parallel::Tp, Pairs = Parallel::ReplicaTp;
+  const Want wants[] = {{cli::kParallelQwen38, Tp, Tp, Pairs, Pairs},     {cli::kParallelQwen4, Tp, Tp, Pairs, Pairs},
+                        {cli::kParallelFlashNext, Tp, Tp, Pairs, Pairs}, {cli::kParallelInkling, Tp, Tp, Tp, Pairs},
+                        {cli::kParallelMuse, Tp, Tp, Tp, Tp},            {cli::kParallelD1, One, One, One, One}};
+  CHECK_EQ(std::size(wants), cli::kParallelModels.size());
+  for (const Want& w : wants) {
+    for (const uint32_t n : {1u, 2u, 8u, 16u}) {
+      CHECK(cli::choose_parallel(w.model, 1, n).mode == One);
+      CHECK(cli::choose_parallel(w.model, 2, n).mode == w.two);
+      CHECK(cli::choose_parallel(w.model, 4, n).mode == (n == 1 ? w.four_one : n == 2 ? w.four_two : w.four_many));
+      // two cards that cannot reach each other's memory: one, and why
+      const cli::ParallelChoice apart = cli::choose_parallel(w.model, 1, n, "no peer access");
+      CHECK(apart.mode == One && (!w.model.tp || apart.why == "no peer access"));
+      // an option of one card alone; the model that does not fit one keeps two
+      const cli::ParallelChoice held = cli::choose_parallel(w.model, 2, n, "", "an option");
+      CHECK(held.mode == (w.model.one_card ? One : Tp) && (held.why == "an option") == w.model.one_card);
+    }
+    for (const uint32_t cards : {1u, 2u, 4u}) CHECK(!cli::choose_parallel(w.model, cards, 1).why.empty());
+    for (const Parallel asked : {One, Tp, Parallel::Replica, Pairs})   // an asked mode stays
+      CHECK(cli::resolve_parallel(asked, w.model, 2, 1) == asked);
+  }
 }
 
 int main() {
@@ -260,6 +271,7 @@ int main() {
   check_names_and_spec();
   check_hardware_rule();
   check_max_num_seqs();
+  check_auto();
   std::printf("pipeline_args_test: OK\n");
   return 0;
 }

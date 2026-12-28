@@ -302,6 +302,17 @@ size_t call_close(const std::string& s) {
   return std::string::npos;
 }
 
+// The request's tool `name` is declared strict.
+bool strict_tool(const std::string& name, const json& tools) {
+  if (!tools.is_array()) return false;
+  return std::ranges::any_of(tools, [&](const json& tool) {
+    if (!tool.is_object()) return false;
+    const json& fn = tool.contains("function") ? tool.at("function") : tool;
+    return fn.is_object() && fn.contains("name") && fn.at("name") == name && fn.contains("strict") &&
+           fn.at("strict") == true;
+  });
+}
+
 // A call's text after "<tool_call>" (up to "</tool_call>" or the end of generation).
 // False when the function tag is incomplete.
 bool parse_call(const std::string& body, const json& tools, ToolCall& call) {
@@ -314,39 +325,56 @@ bool parse_call(const std::string& body, const json& tools, ToolCall& call) {
   if (name.find('\n') != std::string::npos || trim(name).empty()) return false;
   call.name = trim(name);
   call.arguments = ojson::object();
+  const bool strict = strict_tool(call.name, tools);
+  size_t past = 0;
   size_t pos = gt + 1;
+  size_t fend = 0;   // the first "</function>" from `pos` on
   for (;;) {
     const size_t p = body.find(kParameter, pos);
     if (p == std::string::npos) break;
-    const size_t fend = body.find(kFunctionEnd, pos);
+    if (fend < pos) fend = body.find(kFunctionEnd, pos);
     if (fend != std::string::npos && fend < p) break;
     const size_t key_at = p + std::char_traits<char>::length(kParameter);
     const size_t kgt = body.find('>', key_at);
     if (kgt == std::string::npos) break;
     const std::string key = trim(body.substr(key_at, kgt - key_at));
     const size_t vstart = kgt + 1;
-    // The value ends at the first "</parameter>" followed (after whitespace) by the
-    // next parameter, the end of the function or the end of the call; any other
-    // "</parameter>" is part of the value, as is a whole call the value quotes.
+    // The value ends at the first "</parameter>" followed (after whitespace) by the next parameter, the end of the
+    // function or the end of the call. A value may quote parameters, tags and all: where such a close leaves an
+    // opening "<parameter=" of the value's own text without its close, the value goes on to the first one that
+    // leaves every opening closed, if there is one. Any other "</parameter>" is part of the value, as is a whole
+    // call the value quotes. A strict tool's value holds no line that closes a parameter (structured_output.cc), so
+    // it ends at the first. The bytes read past a first close are bounded by the call's size, over all its values.
     size_t end = std::string::npos;
+    size_t opens = 0;                              // the value's own "<parameter=" not closed yet
+    bool pairs = !strict && past <= body.size();   // a later close may still leave the value's pairs whole
+    size_t first = std::string::npos;              // the first close the call goes on after
+    size_t stop = body.size();                     // where the reading stopped
     for (size_t c = body.find('<', vstart); c != std::string::npos; c = body.find('<', c)) {
       if (const size_t q = quoted_call_end(body, c); q != std::string::npos) {
         c = q;
         continue;
       }
       if (!starts_at(body, c, kParameterEnd)) {
+        if (pairs && starts_at(body, c, kParameter)) ++opens;
         ++c;
         continue;
       }
       size_t after = c + std::char_traits<char>::length(kParameterEnd);
       while (after < body.size() && is_ws(body[after])) ++after;
-      if (after == body.size() || starts_at(body, after, kParameter) ||
-          starts_at(body, after, kFunctionEnd)) {
-        end = c;
+      const bool ends =
+          after == body.size() || starts_at(body, after, kParameter) || starts_at(body, after, kFunctionEnd);
+      if (ends && (end == std::string::npos || opens == 0)) end = c;
+      if (first == std::string::npos) first = end;
+      if (opens > 0) --opens;
+      else pairs = false;   // this close has no opening in the value
+      if (end != std::string::npos && !pairs) {
+        stop = c;
         break;
       }
       ++c;
     }
+    if (first != std::string::npos) past += stop - first;
     if (end == std::string::npos) break;  // cut mid-value: dropped
     std::string value = body.substr(vstart, end - vstart);
     if (!value.empty() && value.front() == '\n') value.erase(0, 1);

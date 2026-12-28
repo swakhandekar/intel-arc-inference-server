@@ -134,9 +134,6 @@ class Metrics {
   // A speculative iteration: the drafts verified and the ones kept.
   void spec_step(uint32_t drafted, uint32_t kept, const std::string& key = "");
   void inter_token(double seconds, const std::string& key = "");
-  // The serial server's KV in use: the request's positions over its context (0 between requests).
-  void set_kv_usage(double share) { kv_usage_.store(share, std::memory_order_relaxed); }
-  double kv_usage() const { return kv_usage_.load(std::memory_order_relaxed); }
 
   // `trace_spans_dropped`: --otlp-traces-endpoint's spans the full export queue dropped (b70:trace_spans_dropped_total).
   std::string text(const State& s, std::optional<uint64_t> trace_spans_dropped = std::nullopt) const;
@@ -188,7 +185,6 @@ class Metrics {
 
   std::string labels_;   // model_name="...",engine="0"
   std::string parallel_;
-  std::atomic<double> kv_usage_{0};
   uint32_t max_model_len_;
   bool keyed_;
   mutable std::mutex mu_;   // the keyed series' list (a set, once made, is never moved or dropped)

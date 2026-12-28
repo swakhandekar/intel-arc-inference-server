@@ -268,6 +268,7 @@ void Qwen4ExpEngine::lend_idle() {
 
 bool Qwen4ExpEngine::borrow_pages() {
   if (!kv_pool_ || !kv_pool_->elastic) return false;
+  draft_end();
   const std::unique_lock alone(run_mu_);   // no step of any request reads the table or the pages meanwhile
   ElasticKv& e = *kv_pool_->elastic;
   if (e.borrowed() == e.segments()) return false;
@@ -289,6 +290,7 @@ bool Qwen4ExpEngine::borrow_pages() {
 
 bool Qwen4ExpEngine::give_back_pages() {
   if (!kv_pool_ || !kv_pool_->elastic || kv_pool_->elastic->borrowed() == 0) return false;
+  draft_end();
   const std::unique_lock alone(run_mu_);
   if (pf_settle_ && !pf_settle_())
     throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::give_back_pages: a prefill list is still running "
@@ -370,6 +372,7 @@ std::vector<float> Qwen4ExpEngine::read_prefill_last_qsa_scores() {
 }
 
 void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
+  draft_end();
   claim();
   q().rows_at = kNoRows;   // the prompt's head writes its own logits
   const std::unique_lock alone(run_mu_);   // no other request's step while the scratch is the prefill's
@@ -454,11 +457,10 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // sets), the hook at the prompt's end after it.
   const bool hooked = static_cast<bool>(block_hook_);
   const uint32_t N = base + uint32_t(ids.size());
-  const bool ends = hooked && !prefill_part_;   // the cuts near a prompt's end: its last block end, its grid point
-  const uint32_t last_end = ends ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
+  const uint32_t last_end = hooked ? (N - 1) / kBlock * kBlock : 0;   // the prompt's last block end below N
   const auto chunk_rows = [&](uint32_t pos) {
     const uint32_t c = prefill_chunk_rows(pos, N - pos, chunk, hooked, kBlock, /*wide_stride=*/true,
-                                          /*tail=*/0, /*grid=*/ends);
+                                          /*tail=*/0, /*grid=*/hooked);
     return pos < last_end ? std::min(c, last_end - pos) : c;
   };
   struct Chunk {
@@ -479,7 +481,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // chunk. The chunk from the prompt's grid point to its end (at most 63 + kGridMargin rows) always joins the chunk before it, and
   // that one then joins nothing before it: the grid point's snapshot is taken between the two runs of one pass, not
   // after a call of its own, which would read every weight again for those few rows.
-  const uint32_t grid_at = ends ? uint32_t(prefill_grid_point(N)) : 0;
+  const uint32_t grid_at = hooked ? uint32_t(prefill_grid_point(N)) : 0;
   const auto grid_tail = [&](uint32_t j) { return j < n && j > 0 && chunks[j].pos == grid_at; };
   const auto joins = [&](uint32_t j) {
     if (j + 1 >= n || inj || chunks[j].C + chunks[j + 1].C > wrows) return false;
@@ -512,9 +514,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const size_t ring_at = state_snapshot_bytes(d, mtp());   // the drafter's ring in a shadow
   // the drafter's taps: the call's last window() positions, each chunk's rows from the window on into the staging,
   // projected into the ring once the device has finished the chunk - before its hook (save_state reads the ring)
-  const uint32_t ws = drafter_ ? uint32_t(std::max<int64_t>(int64_t(base),
-                                                           int64_t(base) + int64_t(ids.size()) - drafter_->window()))
-                               : 0;
+  const uint32_t ws = drafter_ ? staged_taps(base, uint32_t(ids.size()), 0, 0, drafter_->window()).from : 0;
+  if (drafter_ && ws != base) empty_ring();
   const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
   std::vector<Q4PfTaps> ctaps(n);
   if (drafter_)
@@ -570,6 +571,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const auto ple_rows = [&](uint32_t j) -> Q4PleRows {
     if (!ple) return {};
     ple_issue(j);
+    ple_reads.hand(j);
     return {ple_chunks_[j % kPleSlots]->ptr(), ple_landed_->handle(j % kPleSlots)};
   };
   // the first unit's rows; each next unit's are started after appending one
@@ -775,16 +777,14 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     block_hook_(end, end % kBlock == 0);
   }
   moe_counts_flush();
-  // the scratch is idle until the next prefill: lend it to the tier (a prompt's part: that prefill is next)
-  if (D.lend && !prefill_part_) D.lend->fill();
+  // the scratch is idle until the next prefill: lend it to the tier
+  if (D.lend) D.lend->fill();
 }
 
 
 void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   const model::Qwen4ExpDesc& d = model_.desc;
   require(!injected_ && !block_hook_, "a pass runs without an injected selection or a block hook");
-  require(!runs.empty() && runs.size() <= seqs(), "a pass of " + std::to_string(runs.size()) + " runs");
-  require(pass_heads_.empty(), "the last pass's heads have not all run (prefill_head)");
   // each run's calls act on its request: bound on this thread for the call, as bind() binds a request's own thread
   const struct Bound {
     uint64_t serial;
@@ -798,15 +798,21 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     bound_serial_ = serial_;
     bound_seq_ = slot;
   };
+  // the caller failed before these heads of the last call ran: their requests have no first id
+  for (const PassHead& h : std::exchange(pass_heads_, {})) {
+    use(h.slot);
+    q().broken = true;
+  }
   const uint32_t cap = model_.pf_rows, K = uint32_t(runs.size());
   uint32_t total = 0;
-  for (uint32_t i = 0; i < K; ++i) {
-    require(runs[i].slot < seqs() && runs[i].n > 0 && runs[i].ids, "a run's slot or ids");
-    for (uint32_t k = 0; k < i; ++k) require(runs[k].slot != runs[i].slot, "a slot twice in one pass");
-    total += runs[i].n;
+  std::vector<CallRun> in;
+  for (const PrefillRunIn& r : runs) {
+    if (r.slot < seqs()) use(r.slot);
+    in.push_back({r.slot, stage_control()->pos, r.n, r.snap});
+    total += r.n;
   }
-  require(total <= cap, "a call of " + std::to_string(total) + " rows exceeds the prefill scratch's " +
-                            std::to_string(cap));
+  if (const std::string why = call_error(in, call_rules(seqs(), cap), max_len_); !why.empty()) require(false, why);
+  draft_end();
   for (const PrefillRunIn& r : runs) {
     use(r.slot);
     claim();
@@ -826,12 +832,8 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       require(r.ids[k] < d.vocab, "id " + std::to_string(r.ids[k]) + " is outside the vocabulary (" +
                                       std::to_string(d.vocab) + " rows)");
     base[i] = stage_control()->pos;
-    require(r.snap == 0 || (r.snap > base[i] && r.snap < base[i] + r.n),
-            "request " + std::to_string(r.slot) + "'s snapshot point is not inside its run");
     q().snap_at = 0;
     q().snap_view = false;
-    require(size_t(base[i]) + r.n <= max_len_, "pos " + std::to_string(base[i]) + " + " + std::to_string(r.n) +
-                                                    " ids exceeds max_len " + std::to_string(max_len_));
     const PromptMedia* const pm = q().media.get();
     require(!kernels::qwen4exp::shapes(d).mrope || !pm || base[i] + r.n < pm->pos.size() ||
                 media_decodable(pm, base[i] + r.n, base[i] + r.n, d.hidden),
@@ -890,15 +892,16 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   std::vector<uint32_t> df_from(K, 0), stage0(K, 0);
   const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
   if (drafter_) {
-    const uint64_t w = drafter_->window();
     uint32_t at = 0;
     for (uint32_t k = 0; k < K; ++k) {
-      const uint64_t end = uint64_t(base[k]) + runs[k].n;
-      // a snapshot point's ring holds the window of the point
-      const uint64_t to = runs[k].snap ? runs[k].snap : end;
-      df_from[k] = uint32_t(to > w ? std::max<uint64_t>(base[k], to - w) : base[k]);
+      const StagedTaps t = staged_taps(base[k], runs[k].n, runs[k].snap, runs[k].reach, drafter_->window());
+      df_from[k] = t.from;
+      if (t.from != base[k]) {
+        use(runs[k].slot);
+        empty_ring();
+      }
       stage0[k] = at;
-      at += uint32_t(end - df_from[k]);
+      at += t.rows;
     }
     require(size_t(at) + 256 <= df_staging_->size() / tap_row,
             "the runs' tapped rows (" + std::to_string(at) + ") exceed the drafter's staging");
@@ -929,6 +932,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     const Part& t = parts[j];
     const PrefillRunIn& r = runs[t.k];
     use(r.slot);
+    if (ple_ssd) ple_reads.hand(j);
     Q4PfTaps* tp = nullptr;
     if (drafter_ && t.pos + t.rows > df_from[t.k]) {
       Q4PfTaps& x = taps[j];
@@ -992,6 +996,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   for (uint32_t j = 1; j < parts.size(); ++j)
     if (parts[j].k == parts[j - 1].k) {
       use(runs[parts[j].k].slot);
+      image_saved();
       if (!q().snap_sh) q().snap_sh = std::make_unique<l0::Mem>(stage_ctx(), l0::MemKind::Host, state_bytes());
       snaps.push_back({j, q().snap_sh->as<uint8_t>(), shadow_copies(parts[j].pos)});
     }
@@ -1018,6 +1023,11 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   } catch (...) {
     broke();
     throw;
+  }
+  for (uint32_t k = 0; k < K; ++k) {   // the n-gram rows of each prompt's next call, while the card runs this one
+    use(runs[k].slot);
+    q().next = {runs[k].ids, base[k], runs[k].n, runs[k].ahead};
+    q().warm_next();
   }
   if (!D.cx.wait_for(tmo))
     fail("the prefill pass of " + std::to_string(K) + " runs (" + std::to_string(total) +
@@ -1057,7 +1067,8 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         drafter_->save_ring(stage_imm(), q().snap_sh->as<uint8_t>() + ring_at);
       }
       const uint64_t w = drafter_->window();
-      project(std::max({df_from[k], snap, end > w ? uint32_t(end - w) : 0u}), end);
+      const uint32_t to = std::max(end, runs[k].reach);
+      project(std::max({df_from[k], snap, to > w ? uint32_t(to - w) : 0u}), end);
     }
   }
   for (uint32_t k = 0; k < K; ++k)

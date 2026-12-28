@@ -286,7 +286,7 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt, bool ssd) {
     }
   }
   // f. the refused launches; then what the next request does: a restore without a reset (the state first, as
-  //    PrefixSession::begin), or a cold prompt.
+  //    server::PrefixSlots), or a cold prompt.
   for (int n : {1, 40}) {
     if (!ssd) break;
     e.set_block_hook([](uint32_t, bool) {});

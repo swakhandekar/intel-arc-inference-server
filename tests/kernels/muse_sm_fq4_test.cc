@@ -97,13 +97,14 @@ int main(int argc, char** argv) {
                           {6656, 39936, false, "gate|up"},     {19968, 6656, false, "down"},
                           {6656, 202048, false, "lm_head"},    {6656, 4352, false, "q|k|v|g, 2 cards"},
                           {2048, 6656, false, "o_proj, 2 cards"}, {9984, 6656, true, "down, 2 cards"},
+                          {9984, 6656, false, "down, 2 cards, 32 rows"},   // an engine with lists of 32 rows
                           {6656, 19968, false, "gate|up, 2 cards"}, {6656, 101024, false, "lm_head, 2 cards"}};
   l0::Context ctx(0);
   l0::Queue q(ctx);
   l0::Fence fence(q);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   size_t bad = 0;
-  std::printf("%-18s %6s %7s %14s %14s\n", "linear", "K", "N", "rows differing", "max err/bound");
+  std::printf("%-22s %6s %7s %14s %14s\n", "linear", "K", "N", "rows differing", "max err/bound");
   for (const Shape& sh : shapes) {
     const Src src = random_src(sh.K, sh.N, sh.K * 7919u + sh.N);
     const std::vector<uint16_t> x = act_rows(sh.K);
@@ -121,7 +122,7 @@ int main(int argc, char** argv) {
     std::optional<l0::Module> mod32;
     const std::string p32 = kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M32" : "muse_sm_fq4_KS4_M32");
     if (std::filesystem::exists(p32)) mod32.emplace(ctx, p32);
-    // one card's shapes and o_proj's half: the form of two column tiles a sub-group, grid N / 32
+    // one card's shapes, o_proj's and down's halves: the form of two column tiles a sub-group, grid N / 32
     const std::string pairs = kernels::path("muse_sm_fq4_KS4_M32_C2");
     const bool paired = !sh.ks3 && sh.N != 4352 && sh.N != 19968 && sh.N != 101024 && std::filesystem::exists(pairs);
     if (paired) mod32.emplace(ctx, pairs);
@@ -161,7 +162,7 @@ int main(int argc, char** argv) {
           (void)run(0, sizes[j]);
           if (i >= 4) t[j].push_back(us);
         }
-      std::printf("%-18s %6u %7u", sh.name, sh.K, sh.N);
+      std::printf("%-22s %6u %7u", sh.name, sh.K, sh.N);
       for (int j = 0; j < (mod32 ? 3 : 1); ++j) {
         std::ranges::sort(t[j]);
         std::printf("   %u rows %8.1f us", sizes[j], t[j][t[j].size() / 2]);
@@ -212,7 +213,7 @@ int main(int argc, char** argv) {
       });
     for (auto& t : th) t.join();
     const double worst = *std::max_element(worst_t.begin(), worst_t.end());
-    std::printf("%-18s %6u %7u %14zu %14.2e\n", sh.name, sh.K, sh.N, rows_bad, worst);
+    std::printf("%-22s %6u %7u %14zu %14.2e\n", sh.name, sh.K, sh.N, rows_bad, worst);
     bad += rows_bad + (worst <= 1.0 ? 0 : 1);
   }
   CHECK_EQ(bad, size_t(0));

@@ -2,7 +2,7 @@
 // drafter's weights, ring and taps - Global Constraints).
 //
 //   1. runtime::dflash::sizes for z-lab/Qwen3.8-27B-DFlash2 beside Qwen3.8: derived numbers - the
-//      ring 5 layers x 2048 positions x 20 KB = 41,943,040 B (K and V), the taps 8 x 25,600 bf16 = 409,600 B - and
+//      ring 5 layers x 2048 positions x 20 KB = 41,943,040 B (K and V), the taps 16 x 25,600 bf16 = 819,200 B - and
 //      every other buffer from its stated layout.
 //   2. drafter_plan: weights = loader::dflash_weight_bytes; the per-position term is the RoPE rows (128 fp32 = 512 B)
 //      and fixed + per-position x L = sizes(L).total() at several L.
@@ -57,7 +57,7 @@ int main() {
   // 1. the buffers
   const rd::DFlashSizes s = rd::sizes(d, 5120, V, 16384);
   CHECK_EQ(s.ring_k + s.ring_v, size_t(41943040));          // 5 x 2048 x (8 x 128 x 2 B) x 2
-  CHECK_EQ(s.taps, size_t(409600));                          // 8 x 25600 x 2 B
+  CHECK_EQ(s.taps, size_t(819200));                          // 16 x 25600 x 2 B: a 16-row list of draft trees writes them
   CHECK_EQ(s.rope, size_t(16384 + 8) * 128 * 4);
   CHECK_EQ(s.resid, size_t(8) * 5120 * 4);
   CHECK_EQ(s.xa, size_t(8) * 17408 * 2);
@@ -120,7 +120,10 @@ int main() {
   // a drafter since the engine makes them with either proposer.
   CHECK_EQ(on.deep, size_t{103022592});
   // + the verify lists' head choice word (64 B, EngineSizes::head_gate)
-  CHECK_EQ(on.total(), off.total() + dr.bytes(32768) + on.drafter_slots + on.drafter_taps + on.deep + 64);
+  // + the draft trees' row lists of one sequence: 4 Controls of 832 B, 4 row tables of 1,024 B, 4 B a page of 2,048
+  CHECK_EQ(on.slot_state, size_t(4 * 832 + 4 * 1024 + 16 * 4));
+  CHECK_EQ(on.total(),
+           off.total() + dr.bytes(32768) + on.drafter_slots + on.drafter_taps + on.deep + 64 + on.slot_state);
   const std::string loff = runtime::format_memory("x", off, 32'000'000'000ull),
                     lon = runtime::format_memory("x", on, 32'000'000'000ull);
   CHECK(loff.find("drafter") == std::string::npos && lon.find(" drafter ") != std::string::npos);
@@ -193,7 +196,7 @@ int main() {
       CHECK_EQ(rd::seqs_rows(loader::DraftFormat::Int8, false), 8u);
       CHECK_EQ(w4.taps, s4.taps);
       CHECK_EQ(w4.logits, s4.logits / 7 * 31);
-      CHECK_EQ(hp4.rows, size_t{2} * (32 + 8 * 4) * 4 + s4.taps * 4 + (w4.total() - s4.total()));
+      CHECK_EQ(hp4.rows, size_t{2} * (32 + 8 * 4) * 4 + s4.taps * 2 + (w4.total() - s4.total()));
       // past four sequences both tables at eight blocks ([64 + 8 x 8] u32)
       CHECK_EQ(hp4.rows_eight, size_t{2} * ((64 + 8 * 8) - (32 + 8 * 4)) * 4);
       // past eight (tp's 9 to 16 requests) the draft's table at sixteen blocks ([64 + 8 x 16] u32), the rows projection's
@@ -202,7 +205,7 @@ int main() {
         const rd::RowsSizes r = rd::rows_sizes(s4, n);
         CHECK_EQ(r.seqs, size_t(n > 8 ? 768 : 512));
         CHECK_EQ(r.proj_seqs, size_t(n > 8 ? 1024 : 512));
-        CHECK_EQ(r.rows_taps, s4.taps * (n > 8 ? 8 : 4));
+        CHECK_EQ(r.rows_taps, s4.taps * (n > 8 ? 4 : 2));   // 64 or 32 rows, a session's own taps 16
       }
       const runtime::PoolShape p8{8, 64, 65536};
       CHECK_EQ(runtime::plan_pool(q, p8, false, target, {}, kv, hp4).slot_state,

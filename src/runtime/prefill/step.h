@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -77,7 +78,8 @@ struct PrefillSlot {
 // positions pos .. pos + rows - 1, its own state (`slot`: step_chunk's PrefillSlot; null, the buffers' own) and its
 // Control `ctrl` (pos / n_active set by the caller, as before a chunk); `taps` step_chunk's for the run's rows, r0
 // counted from the run's first row. The caller has uploaded every run's ids into `s.ids` at its row0. The runs are
-// contiguous from row 0 in order, together at most the chunk cap, each slot at most once.
+// contiguous from row 0 in order, together at most the chunk cap, each slot at most once but for a prompt's two parts
+// (pass_error).
 //
 // The embedding, every linear, norm and residual fold run ONCE over all the pass's rows; each
 // layer's GDN chain and attention (prep, attention, gate; at int8 its widening) run once a run, one run after the
@@ -85,13 +87,55 @@ struct PrefillSlot {
 // reads and writes only its own rows and state. A run's results are bitwise its alone chunk's where the pass's width
 // takes the same kernel class as the run's own (the linears are row-independent within a class); otherwise they
 // differ by the other class's bf16 rounding. One run is step_chunk, launch for launch.
+// Two runs of one pass may be a prompt's rows and the rows behind them: the second goes on from the state the first
+// leaves. `state_at` (a snapshot point at the run's end) is called behind the run's rows of every GDN layer with the
+// layer's ordinal: it appends the copies of that layer's state and ring, which the next run rewrites.
 struct PassRun {
   uint32_t row0 = 0, rows = 0, pos = 0;
   void* ctrl = nullptr;
   const PrefillSlot* slot = nullptr;
   const PrefillTaps* taps = nullptr;
   const ChunkMedia* media = nullptr;
+  const std::function<void(uint32_t gdn)>* state_at = nullptr;
 };
+// What step_pass refuses about a pass's runs over `layers` layers and `max_len` positions, null where it takes them.
+inline const char* pass_error(std::span<const PassRun> runs, uint32_t max_len, uint32_t layers) {
+  for (size_t i = 0; i < runs.size(); ++i) {
+    const PassRun& r = runs[i];
+    if (r.rows == 0 || r.ctrl == nullptr) return "a run without rows or Control";
+    if (r.row0 != (i == 0 ? 0 : runs[i - 1].row0 + runs[i - 1].rows)) return "the runs are not contiguous in order";
+    if (size_t(r.pos) + r.rows + (r.slot ? r.slot->kv_base : 0) >
+        size_t(r.slot && r.slot->positions ? r.slot->positions : max_len))
+      return "a run's pos + rows exceeds its slot's positions";
+    if (r.taps && !(r.taps->dst && r.taps->sites && r.taps->sites->size() == size_t(layers) + 1 && r.taps->sites->back().empty()))
+      return "a run's taps do not cover every layer, or tap the final norm's fold";
+    for (size_t j = 0; j < i; ++j) {
+      if (runs[j].ctrl == r.ctrl) return "two runs with one Control in a pass";
+      // the rows behind a snapshot point right after those up to it: they go on from the state left there
+      const bool goes_on = j + 1 == i && runs[j].state_at != nullptr && r.pos == runs[j].pos + runs[j].rows;
+      if (runs[j].slot == r.slot && !goes_on) return "two runs of one slot in a pass";
+    }
+  }
+  return nullptr;
+}
+// A pass's parts, in order: each run `k` of a call (its `n` ids from position base[k], a snapshot point `snap` inside or
+// 0) whole, or its rows up to the point and those behind it. `to_snap`: the part ends at its run's point.
+struct PassPart {
+  uint32_t k = 0, pos = 0, rows = 0, row0 = 0;
+  bool to_snap = false;
+};
+template <class Run>
+std::vector<PassPart> pass_parts(std::span<const Run> runs, std::span<const uint32_t> base) {
+  std::vector<PassPart> parts;
+  uint32_t row0 = 0;
+  for (uint32_t k = 0; k < runs.size(); ++k) {
+    const uint32_t to = runs[k].snap != 0 ? runs[k].snap - base[k] : 0;
+    if (to != 0) parts.push_back({k, base[k], to, row0, true});
+    parts.push_back({k, base[k] + to, runs[k].n - to, row0 + to, false});
+    row0 += runs[k].n;
+  }
+  return parts;
+}
 void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t max_len,
                std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
                l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q)

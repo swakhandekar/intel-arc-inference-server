@@ -2,7 +2,7 @@
 // what an image's rows and the positions make them write (tests/server/mock.h media_value) and a fake vision side.
 // Pinned:
 //
-//   1. the serial server: a conversation with an image answers alike with the prefix cache on and off; the next turn
+//   1. the one-request server: a conversation with an image answers alike with the prefix cache on and off; the next turn
 //      restores past the unchanged image, a turn with another image in its place restores no further than the
 //      image's start and answers otherwise, two images in one turn; a text request after them answers as a server
 //      that never saw an image (the engine's media cleared);
@@ -15,11 +15,11 @@
 //      the engine's media holding rows and no positions, /tokenize's expansion, an image part whose text holds the
 //      image token itself refused;
 //   6. a request whose images' tokens (from their headers) take it past the context is refused (400) with none of them
-//      decoded: the serial server, the scheduler and /tokenize;
+//      decoded: the one-request server, the scheduler and /tokenize;
 //   7. the Qwen family's format (a chat template that writes the pad): an image part whose text holds the image token
 //      itself refused (400), as on Inkling's; an image in a message whose role the template writes no images for
 //      refused (400) saying so;
-//   8. a refusal whose text is not valid UTF-8 is a 400 with a JSON body, and the serial server serves the next
+//   8. a refusal whose text is not valid UTF-8 is a 400 with a JSON body, and the one-request server serves the next
 //      request (its turn was given back);
 //   9. a server of several requests: an image request on a slot (its images let go at its end: set_media(null)), then
 //      POST /v1/control/reset or reconfigure, then a text request on that slot - the answer a fresh server's;
@@ -33,7 +33,7 @@
 //  13. a client that hangs up while its first image is in the tower: its second image is not decoded, and the serial
 //      server serves the next request;
 //  14. the image's own fault (refused by its decode) is a 400, a decode that cannot allocate a 503 (the host's state)
-//      and a tower failure a 500 with an error body, on the serial server and the scheduler, each serving the next
+//      and a tower failure a 500 with an error body, on the one-request server and the scheduler, each serving the next
 //      request;
 //  15. the decodes wait for room first come, first served: while a big image's decode holds 2 GB of the 2.4 GB, a
 //      second big one waits, and a small one that came after it waits behind it although it would fit;
@@ -41,7 +41,7 @@
 //      neither a run nor incoming until its images are encoded), and is then served on the reset scheduler;
 //  17. a request's images past 400 MP together are refused (400) from their headers, none decoded; once its images
 //      have taken longer to decode than the server's limit, the next is refused (400) without being decoded;
-//  18. the serial server: an image request in its tower run has not taken the turn - a text request is served
+//  18. the one-request server: an image request in its tower run has not taken the turn - a text request is served
 //      meanwhile, a streamed image request refused by its header gets its 400 in the stream - and is then served;
 //  19. the features alive: past the limit a fresh image drops the kept features first; with a request still holding
 //      them it is a 503, and once that request has ended the same image is served;
@@ -53,9 +53,13 @@
 //      second on 8 slots; /tokenize's expansion of two images; images in the system's, an earlier user's, a tool's
 //      and the last user's message beside tool definitions, each image's rows at its own place in the prompt's
 //      order; `<|patch|>` typed into a text part stays text; an image refused at its header or by its decode is a
-//      400 naming it and the next request is served; 8 image requests at once answer as each does alone.
+//      400 naming it and the next request is served; 8 image requests at once answer as each does alone;
+//  24. on servers of one and of three requests, the cache on and off: an image request, one held to a JSON schema and
+//      one whose client hangs up arrive together; the first two answer as each does alone, the third stops, and
+//      POST /v1/control/reconfigure switches once they have ended.
 //
 // usage: images_server_test
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -69,9 +73,12 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -80,6 +87,8 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "server/engine_slots.h"
+#include "server/grammar.h"
 #include "server/mock.h"
 #include "server/prefix_cache.h"
 #include "server/server.h"
@@ -102,6 +111,19 @@ struct MallocAlloc : server::HostAlloc {
 
 // the Qwen4 format's pieces on the mock tokenizer: an image's markers and pad as their ids
 struct PiecesTok : MockTok {
+  // The words and pieces known when a grammar first asks; every other id is a marker, which no grammar here allows.
+  std::shared_ptr<const server::grammar::TokenTable> token_table() override {
+    std::lock_guard<std::recursive_mutex> lock(mu);
+    std::vector<std::string> bytes(vocab_used());
+    std::vector<uint8_t> marker(vocab_used(), 1);
+    const auto set = [&](uint32_t id, const std::string& text) {
+      bytes[id] = text;
+      marker[id] = text.starts_with("<|");
+    };
+    for (uint32_t i = 0; i < vocab.size(); ++i) set(1000 + i, piece(1000 + i));
+    for (const auto& [id, text] : raw_pieces) set(id, text);
+    return server::grammar::TokenTable::make(std::move(bytes), std::move(marker));
+  }
   // Muse's renderer writes an image part's `<|patch|>` with no space around it: its own id, as the model's tokenizer
   // reads the special token
   std::vector<uint32_t> encode(std::string_view text) override {
@@ -314,7 +336,7 @@ struct Fixture {
                                   ? std::make_shared<FakeVision>(kMusePad, std::pair{kMuseStart, kMuseEnd})
                                   : std::make_shared<FakeVision>(inkling ? kInkPad : kPad);
     if (tweak) tweak(options);
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, batch);
+    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, batch ? batch : &slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -352,6 +374,7 @@ struct Fixture {
   PiecesTok tok;
   ChatTemplates tmpl;
   StateMockEngine engine;
+  EngineSlots slots{engine};
   MallocAlloc alloc;
   server::Options options;
   std::shared_ptr<FakeVision> fake;
@@ -449,10 +472,117 @@ void conversation(Fixture& on, Fixture& off, Fixture& fresh, const char* what, u
               what, r2.cached, r3.cached);
 }
 
+// StateMockEngine whose choice keeps to the request's grammar: of its words the first allowed one from the state's own
+// on, the end of the text where none is. Its steps can be slow (requests then run beside each other).
+struct Choosing : StateMockEngine {
+  std::atomic<int> step_ms{0};
+  std::atomic<uint32_t> steps{0};
+  bool first = false;   // the id after a prompt is not chosen yet
+  uint32_t choose(const server::Sampling& s, std::span<const uint32_t> tail) const {
+    const uint32_t own = next();
+    if (s.grammar == nullptr) return own;
+    const server::grammar::Row row = s.grammar->row(tail);
+    const size_t from = size_t(std::ranges::find(words, own) - words.begin());
+    for (size_t i = 0; i < words.size(); ++i)
+      if (const uint32_t id = words[(from + i) % words.size()]; row.allows(id)) return id;
+    return 248046;
+  }
+  void settle(const server::Sampling& s) {
+    if (std::exchange(first, false)) cur = choose(s, {});
+  }
+  void prefill(const std::vector<uint32_t>& ids) override {
+    StateMockEngine::prefill(ids);
+    first = true;
+  }
+  void ingest(const std::vector<uint32_t>& ids) override {   // a prompt's last id with the split
+    StateMockEngine::ingest(ids);
+    first = true;
+  }
+  std::optional<uint32_t> pending_id(const server::Sampling& s) override {
+    settle(s);
+    return cur;
+  }
+  uint32_t step(const server::Sampling& s) override {
+    settle(s);
+    if (step_ms != 0) std::this_thread::sleep_for(std::chrono::milliseconds(step_ms.load()));
+    ++steps;
+    const uint32_t id = cur;
+    consume(id);
+    cur = choose(s, std::span(&id, 1));
+    return id;
+  }
+};
+
+// 24: `n` requests at once.
+void beside(uint32_t n, size_t cache_bytes) {
+  Choosing e[3];
+  EngineSlots slots = n == 1 ? EngineSlots(e[0], cache_bytes != 0) : EngineSlots({&e[0], &e[1], &e[2]}, cache_bytes != 0);
+  Fixture f(cache_bytes, true, &slots);
+  std::vector<uint32_t> words = f.engine.words;
+  for (const uint32_t id : f.tok.raw("{}[]\":,colrsedgnbu", 1)) words.push_back(id);
+  for (Choosing& c : e) c.words = words;
+  const auto steps = [&] { return e[0].steps + e[1].steps + e[2].steps; };
+  const json picture = json::array({turn("user", json::array({text("what is this"), image("wide cat")}))});
+  const json schema = json::parse(R"({"type": "object", "properties": {"colors": {"type": "array", "minItems": 6,
+      "maxItems": 6, "items": {"enum": ["red", "green", "blue"]}}}, "required": ["colors"], "additionalProperties": false})");
+  const auto constrained = [&] {
+    return f.post("/v1/chat/completions",
+                  {{"model", "mock-model"}, {"messages", json::array({turn("user", "name six colors")})},
+                   {"max_tokens", 200}, {"return_token_ids", true}, {"chat_template_kwargs", {{"enable_thinking", false}}},
+                   {"response_format", {{"type", "json_schema"}, {"json_schema", {{"name", "c"}, {"schema", schema}}}}}});
+  };
+  const Reply seen = f.chat(picture, 40), colors = constrained();   // each alone
+  CHECK(seen.status == 200 && colors.status == 200);
+  CHECK_EQ(seen.out_ids.size(), size_t(40));
+  const json answer = json::parse(f.tok.decode(colors.out_ids));
+  CHECK_EQ(answer.at("colors").size(), size_t(6));
+
+  for (Choosing& c : e) c.step_ms = 2;
+  const uint32_t before = steps();
+  const auto status = [&] {
+    const auto r = httplib::Client("127.0.0.1", f.server->bound_port()).Get("/v1/status");
+    CHECK(r);
+    const json j = json::parse(r->body);
+    return std::pair(j.at("running").get<uint32_t>(), j.at("waiting").get<uint32_t>());
+  };
+  const auto until = [&](uint32_t running, uint32_t waiting) {
+    for (int i = 0; i < 1000 && status() != std::pair(running, waiting); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(status() == std::pair(running, waiting));
+  };
+  std::thread gone([&] {   // its client leaves after half a second
+    httplib::Client c("127.0.0.1", f.server->bound_port());
+    c.set_read_timeout(0, 500'000);
+    CHECK(!c.Post("/v1/chat/completions",
+                  json{{"messages", json::array({turn("user", "write forever")})}, {"max_tokens", 900}}.dump(),
+                  "application/json"));
+  });
+  until(1, 0);
+  Reply a, b;
+  std::thread ta([&] { a = f.chat(picture, 40); }), tb([&] { b = constrained(); });
+  until(n, 3 - n);
+  // the settings switch once these three have ended
+  CHECK_EQ(f.post("/v1/control/reconfigure", {{"prefill-chunk", 64}}).status, 200);
+  gone.join();
+  ta.join();
+  tb.join();
+  CHECK(a.status == 200 && b.status == 200);
+  CHECK(a.out_ids == seen.out_ids);
+  CHECK(b.out_ids == colors.out_ids);
+  CHECK_EQ(slots.most_rows, size_t(n));
+  CHECK(steps() - before < 900);   // the request whose client left stopped
+  CHECK(f.chat(picture, 40).out_ids == seen.out_ids);
+  CHECK(constrained().out_ids == colors.out_ids);
+  std::printf("%u at once, cache %s: an image, an answer held to a schema (%s) and a client that leaves; both answers as "
+              "alone, and after a switch of the settings\n", n, cache_bytes ? "on" : "off", answer.dump().c_str());
+}
+
 }  // namespace
 
 int main() {
-  {   // 1: the serial server
+  for (const uint32_t n : {1u, 3u})
+    for (const size_t cache : {size_t(0), size_t(1) << 20}) beside(n, cache);
+  {   // 1: the one-request server
     Fixture on(size_t(1) << 20), off(0), fresh(0);
     conversation(on, off, fresh, "serial");
     CHECK(on.engine.media_sets > 0);
@@ -641,7 +771,7 @@ int main() {
     CHECK(dropped.error.starts_with("the chat template wrote 1 of the request's 2 image parts"));
     std::printf("qwen: an image in a role the template writes none for is refused: %s\n", dropped.error.c_str());
   }
-  {   // 8: a refusal whose text is not valid UTF-8 answers 400 with a JSON body, and the serial server serves on
+  {   // 8: a refusal whose text is not valid UTF-8 answers 400 with a JSON body, and the one-request server serves on
     Fixture f(0);
     std::string url = "data:";
     for (int i = 0; i < 10; ++i) url += "\xc3\xa9";   // the 24-byte quote ends inside the tenth character
@@ -870,7 +1000,7 @@ int main() {
     std::printf("past 400 MP refused from the headers (%s); past the decode time the next image refused (%s)\n",
                 many.error.c_str(), slow.error.c_str());
   }
-  {   // 18: the serial server reads a request's images before its turn
+  {   // 18: the one-request server reads a request's images before its turn
     Fixture f(0);
     FakeVision& v = *f.fake;
     v.hold = true;

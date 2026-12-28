@@ -12,13 +12,57 @@ The checkpoint is the same. Decode is the same too: it reads the int4 weights an
 
 ## Speed
 
-The gain is largest on Qwen3.8-27B, whose dense layers are most of its prompt pass. [benchmarks.md](benchmarks.md#the-prompt-pass)
+Prompts of 4k and 32k ids read this much faster than with the bf16 pass:
+
+| Model | One card | Two cards, `tp` |
+|---|---|---|
+| Qwen3.8-27B | 62 to 67 % | 66 to 76 % |
+| Qwen4-35B-A3B | 17 to 22 % | 16 to 19 % |
+| Qwen3.8-Flash-Next | - | 22 to 26 % |
+| Inkling 2 Mini | 3 to 5 % | 27 to 34 % |
+| Muse Glimmer 1.5 | 65 to 92 % | 47 to 64 % |
+
+The gain is largest on Qwen3.8-27B and Muse Glimmer 1.5, whose dense layers are most of their prompt pass. [benchmarks.md](benchmarks.md#the-prompt-pass)
 lists both passes for every model at 4k and 32k.
 
 ## Accuracy
 
 The int8 pass is an approximation of the bf16 pass. Its results differ slightly more from the original model than bf16's,
-so it is off by default. On Qwen3.8-27B, compared with the bf16 pass:
+so it is off by default. b70-serve prints what it changes on the model it serves when it starts.
+
+Copying is where a small error shows: a wrong character in a path or a hash breaks a tool call. Each model was asked for 12
+tool calls that copy about 500 tokens of a file (hashes, settings, source code) out of prompts of 3k to 32k tokens, on two
+cards, and its choice for every token was compared with the right call. The table counts the tokens the bf16 pass copies
+right:
+
+| Model | Copied tokens | Wrong with the int8 pass | What changed |
+|---|---:|---:|---|
+| Qwen3.8-27B | 6,504 | 1 | the first space of a copy, a near tie for the bf16 pass too |
+| Qwen4-35B-A3B | 6,505 | 0 | - |
+| Qwen3.8-Flash-Next | 6,499 | 2 | the start of one copy, which began at another line of the file; one digit of a hash, a near tie for the bf16 pass too |
+| Inkling 2 Mini | 6,170 | 0 | - |
+| Muse Glimmer 1.5 | 5,035 | 1 | the end of a copy, set after a statement in the middle of the code; a near tie for the bf16 pass too |
+
+The int8 KV cache alone changed no copied token on any of the four models that have it. Together with the int8 pass it adds
+none on Qwen4-35B-A3B and one, the start of a second copy, on Qwen3.8-Flash-Next.
+
+Where a copy starts was measured with 48 more calls, with thinking off. Each prompt of about 9k tokens holds five settings
+files that look alike, and asks for a range of lines by their numbers alone, "Write lines 6 to 27 of" one file, without
+naming what stands there:
+
+| Model | Prompt pass | Calls that begin at the line asked for |
+|---|---|---:|
+| Qwen3.8-27B | bf16 | 41 of 48 |
+| Qwen4-35B-A3B | bf16 | 34 of 48 |
+| Qwen3.8-Flash-Next | bf16 | 31 of 48 |
+| Qwen3.8-Flash-Next | int8 | 31 of 48 |
+
+Finding a line by its number among many similar ones is hard for all three models, whichever pass reads the prompt: a
+miss copies other lines of the files. The table says nothing about calls that name the text they want. On Flash-Next the
+int8 pass finds the line in three calls the bf16 pass misses, and misses it in three others. Of the 438 tokens of these
+first lines that the bf16 pass gets right, the int8 pass gets 5 wrong, in four calls.
+
+On Qwen3.8-27B, compared with the bf16 pass:
 
 | Check | Result |
 |---|---|

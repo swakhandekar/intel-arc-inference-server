@@ -1,7 +1,7 @@
 // Host only: GET /v1/telemetry (server/server.cc) - the identity, the queue and the KV pools as of the scheduler's
 // last tick, the slots holding a request, the requests that ended most recently and the cumulative counters. The
 // route exists without --metrics (the counters are recorded whatever the flag says, the route and the exporter stay
-// behind it); the monitor client (tools/monitor) reads it. Serial (MockEngine) and under the scheduler
+// behind it); the monitor client (tools/monitor) reads it. One request (EngineSlots over MockEngine) and several
 // (MockBatchEngine); the API key gates it like every other /v1 route.
 #include <chrono>
 #include <cstdio>
@@ -14,6 +14,7 @@
 
 #include "check.h"
 #include "server/api_key.h"
+#include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
 
@@ -50,17 +51,18 @@ server::Options options() {
   o.port = 0;
   o.served_model = "mock-model";
   o.eos_ids = {248046};
-  o.parallel_desc = "1 card";   // what b70-serve sets for the serial path
+  o.parallel_desc = "1 card";   // what b70-serve sets for one card
   return o;
 }
 
-// The JSON shape on the serial path without --metrics: the identity, the empty queue and pools, the empty slot rows
-// and recent list and the zero totals; after one request that ends by max_tokens, its record and the counters.
+// The JSON shape of the one-request server without --metrics: the identity, the empty queue and pools, the empty slot
+// rows and recent list and the zero totals; after one request that ends by max_tokens, its record and the counters.
 void test_shape() {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
-  server::Server srv({tok, tmpl, engine}, options());
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl, engine}, options(), &srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   const json j = h.telemetry();
@@ -93,8 +95,8 @@ void test_shape() {
   CHECK_EQ(t["recent"].size(), size_t(1));
   const json rec = t["recent"][0];
   CHECK_EQ(rec["reason"].get<std::string>(), std::string("length"));
-  CHECK_EQ(rec["slot"].get<int>(), -1);   // the serial path has no slot
-  CHECK_EQ(rec["seq"].get<uint64_t>(), uint64_t(0));
+  CHECK_EQ(rec["slot"].get<int>(), 0);
+  CHECK(rec["seq"].get<uint64_t>() > 0);   // the scheduler's grant generation
   CHECK_EQ(rec["prompt_tokens"].get<uint64_t>(), done["usage"]["prompt_tokens"].get<uint64_t>());
   CHECK_EQ(rec["completion_tokens"].get<uint64_t>(), uint64_t(4));
   CHECK_EQ(rec["cached_tokens"].get<uint64_t>(), uint64_t(0));
@@ -112,7 +114,7 @@ void test_shape() {
   CHECK_EQ(totals["finished"]["error"].get<uint64_t>(), uint64_t(0));
   CHECK_EQ(totals["finished"]["repetition"].get<uint64_t>(), uint64_t(0));
   srv.stop();
-  std::printf("shape: identity, queue, pools, slot rows, recent and totals on the serial path\n");
+  std::printf("shape: identity, queue, pools, slot rows, recent and totals of the one-request server\n");
 }
 
 struct MallocAlloc : server::HostAlloc {
@@ -120,7 +122,7 @@ struct MallocAlloc : server::HostAlloc {
   void free(void* p, size_t) override { std::free(p); }
 };
 
-// The serial server with the prefix cache: the second identical prompt is a hit; the totals carry the queries and
+// The one-request server with the prefix cache: the second identical prompt is a hit; the totals carry the queries and
 // the hits.
 void test_prefix() {
   MockTok tok;
@@ -131,7 +133,8 @@ void test_prefix() {
   server::Options o = options();
   o.prefix_cache_bytes = size_t(1) << 20;
   o.prefix_alloc = &alloc;
-  server::Server srv({tok, tmpl, engine}, o);
+  EngineSlots srv_slots(engine, /*hooked=*/true);
+  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   const json first = h.chat("one two three four five six seven eight nine", 4);
@@ -148,7 +151,7 @@ void test_prefix() {
   std::printf("prefix cache: %llu of the second turn's ids hit\n", (unsigned long long)hits);
 }
 
-// The serial server with a speculative engine (MTP bursts): the speculative counters in the totals and in the
+// The one-request server with a speculative engine (MTP bursts): the speculative counters in the totals and in the
 // finished request's record.
 void test_serial_spec() {
   MockTok tok;
@@ -156,7 +159,8 @@ void test_serial_spec() {
   MockEngine engine;
   engine.mtp = 3;
   engine.bursts = {2};   // every K = 3 iteration keeps one draft
-  server::Server srv({tok, tmpl, engine}, options());
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl, engine}, options(), &srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   engine.script = tok.encode("a b c d e f g h");
@@ -240,7 +244,8 @@ void test_loading() {
     MockTok tok;
     MockTemplate tmpl;
     MockEngine engine;
-    server::Server srv({tok, tmpl, engine}, options());
+    EngineSlots srv_slots(engine);
+    server::Server srv({tok, tmpl, engine}, options(), &srv_slots);
     CHECK(srv.start());
     port = srv.bound_port();
     srv.stop();
@@ -269,7 +274,8 @@ void test_api_key() {
   MockEngine engine;
   server::Options o = options();
   o.api_keys = server::ApiKeys::single(kKey);
-  server::Server srv({tok, tmpl, engine}, o);
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
   CHECK(srv.start());
   const int port = srv.bound_port();
   httplib::Client c("127.0.0.1", port);

@@ -20,10 +20,19 @@
 //
 //   * the keys of row m: [lo_m, hi_m], hi_m = pos + m, lo_m = hi_m + 1 - WINDOW (clamped at 0) in a sliding layer
 //     (the window includes the query), 0 in a global one; a key outside [lo_m, hi_m] scores -INF (weight exact 0).
-//   * GLOBAL: blocks of blk_keys(pos + m + 1) keys (multiples of 32) from 0, rows = positions.
+//   * GLOBAL: blocks of blk_keys(pos + m + 1) keys (multiples of 32) from 0, rows = positions. A block is one
+//     work-group whatever the row count and costs a partial result a head and row to write and to sum, so few and long
+//     blocks are the fastest for lists of 4 to 16 rows, and level with more of them for one row up to 32k keys.
 //   * SLIDING: ABSOLUTE 32-key blocks [base + 32 b, + 32) from base = lo_0 rounded down to 32 (65 blocks for the
 //     2048-key window); key p is ring row p & (RING - 1). RING is a multiple of 32, so every 32-key tile is contiguous
 //     ring rows and no 2D read ever crosses the ring's end.
+//
+// KV_PAGED (the KV page in positions, runtime::kKvPage; undefined on every other command line), GLOBAL only: kv_k, kv_v
+// and kv_so are the layer's pool of pages, and both decode entries take the page table as a last argument, `pages`,
+// CTRL_KV_STRIDE / KV_PAGED entries a slot: position p of a slot is row pages[(slot x stride + p) / KV_PAGED] x
+// KV_PAGED + p % KV_PAGED (stride 0: slot 0). A block may start inside a page and end in another one, so the page is
+// looked up where keys are read: 32 or 16 of them from a multiple of as many, which never lie in two pages. Every
+// output byte is the flat cache's.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -71,6 +80,9 @@
 #endif
 #if SLIDING && ((RING % 64) != 0 || RING < WINDOW + M || (WINDOW + 62) / 64 + 1 > TGT)
 #error "muse_attn: the ring is whole 64-key blocks holding the window, and the window's blocks fit TGT"
+#endif
+#if defined(KV_PAGED) && (SLIDING || KV_PAGED % 32 != 0)
+#error "muse_attn KV_PAGED: a global layer's cache, a page of whole 32-key tiles"
 #endif
 #define GQA (Q_HEADS / KV_HEADS)
 #define HD 128
@@ -120,10 +132,37 @@ inline uint dq_pair(uint w, uint sh, float o, float s) {
 #endif
 #endif
 
+// Where the entries read a global row's keys: in the slot's flat rows, or in the page that holds them.
+#ifdef KV_PAGED
+#define PAGES_ARG , __global const uint* restrict pages
+// Declares the page of key p of the slot whose table starts at `first`: its rows of K, V and the scales, and how many of
+// them hold keys up to `last` (rows past those read as zeros, as past the flat cache's last key).
+#define PAGE_OF(p, first, last)                                                        \
+  const size_t pg_row = (size_t)pages[(first) + (p) / KV_PAGED] * KV_PAGED * KV_HEADS; \
+  __global const uint* pg_k = kv_k + pg_row * 16u;                                     \
+  __global const uint* pg_v = kv_v + pg_row * 16u;                                     \
+  __global const uint* pg_so = kv_so + pg_row * 8u;                                    \
+  const int pg_h = (int)min((last) + 1u - (p) / KV_PAGED * KV_PAGED, (uint)KV_PAGED);
+#define PAGE_ROW(p) ((p) % KV_PAGED)
+#define ROWS_K pg_k
+#define ROWS_V pg_v
+#define ROWS_SO pg_so
+#define ROWS_H pg_h
+#else
+#define PAGES_ARG
+#define PAGE_OF(p, first, last)
+#define PAGE_ROW(p) p
+#define ROWS_K kv_k
+#define ROWS_V kv_v
+#define ROWS_SO kv_so
+#define ROWS_H rows_h
+#endif
+
+#define BLK_MIN 128u   /* a global row's shortest block (runtime::muse::kFullBlockMin) */
 inline uint blk_keys(uint len) {
   uint p = (len + TGT - 1) / TGT;
   p = (p + 31u) & ~31u;
-  return max(32u, p);
+  return max(BLK_MIN, p);
 }
 inline uint key_lo(uint hi) {
 #if SLIDING
@@ -151,7 +190,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global const ushort* restrict attn_q,
                                __global const uint* restrict kv_k, __global const uint* restrict kv_v,
                                __global const uint* restrict kv_so, __global float* restrict attn_acc,
-                               __global float2* restrict attn_ms) {
+                               __global float2* restrict attn_ms PAGES_ARG) {
   // Single shared 8 KB SLM buffer for K then V (8,192 B/WG -> 16 WGs/Xe-core = 32/32 thread slots).
   __local uint smem_kv[NKA][NDA][8][16];
 #endif
@@ -183,6 +222,8 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 #if SLIDING
     kv_k += (size_t)slot * RING * KV_HEADS * HD;
     kv_v += (size_t)slot * RING * KV_HEADS * HD;
+#elif defined(KV_PAGED)
+    const uint first_page = slot * kv_stride / KV_PAGED;
 #else
     kv_k += (size_t)slot * kv_stride * KV_HEADS * 16u;
     kv_v += (size_t)slot * kv_stride * KV_HEADS * 16u;
@@ -196,7 +237,9 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
 #else
     const uint s = blk_keys(bound + 1u);
     const uint bstart = blk * s;
+#ifndef KV_PAGED
     const int rows_h = (int)(bound + 1u);
+#endif
 #endif
     if (bstart > bound) return;
     const uint bend = min(bstart + s, bound + 1u);
@@ -217,7 +260,12 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
     float8 mx = (float8)(-INFINITY), lsum = (float8)(0.0f);
 
     for (uint t0 = bstart; t0 < bend; t0 += KT) {
+#ifdef KV_PAGED
+      PAGE_OF(t0, first_page, bound)
+      const uint kr = PAGE_ROW(t0);
+#else
       const uint kr = key_row(t0);
+#endif
       float8 sacc[NKA];
       sacc[0] = (float8)(0.0f);
       sacc[1] = (float8)(0.0f);
@@ -239,7 +287,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
       if (t0 > bstart) barrier(CLK_LOCAL_MEM_FENCE);
       {
         uint so[8];
-        LOAD_SO16(kv_so, so_w, rows_h, so_p, j, kr + 16u * sg, l, so);
+        LOAD_SO16(ROWS_SO, so_w, ROWS_H, so_p, j, kr + 16u * sg, l, so);
         vso[0] = so[4]; vso[1] = so[5]; vso[2] = so[6]; vso[3] = so[7];
         float ks[4], ko[4];
 #pragma unroll
@@ -250,7 +298,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
         for (uint h = 0; h < 2u; ++h) {
           uint kw[8];
           intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-              (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + h * 8u), (int)(kr + 16u * sg)), kw);
+              (__global void*)ROWS_K, kq_w, ROWS_H, kq_p, (int2)((int)(j * 16u + h * 8u), (int)(kr + 16u * sg)), kw);
 #pragma unroll
           for (uint g = 0; g < 4u; ++g) {
             const uint kk = h * 4u + g;
@@ -366,7 +414,7 @@ __kernel void muse_attn_decode(__global const uint* restrict ctrl, __global cons
         for (uint h = 0; h < 2u; ++h) {
           uint vw[8];
           intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-              (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + h * 8u), (int)(kr + 16u * sg)), vw);
+              (__global void*)ROWS_V, kq_w, ROWS_H, kq_p, (int2)((int)(j * 16u + h * 8u), (int)(kr + 16u * sg)), vw);
           const float vs0 = f16_lo(vso[h * 2u]), vo0 = f16_hi(vso[h * 2u]);
           const float vs1 = f16_lo(vso[h * 2u + 1u]), vo1 = f16_hi(vso[h * 2u + 1u]);
 #pragma unroll
@@ -439,7 +487,7 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __global const ushort* restrict attn_q,
                                       __global const uint* restrict kv_k, __global const uint* restrict kv_v,
                                       __global const uint* restrict kv_so, __global float* restrict attn_acc,
-                                      __global float2* restrict attn_ms) {
+                                      __global float2* restrict attn_ms PAGES_ARG) {
   __local uint smem_k[SH_NKA][NDA][8][16];
   __local uint smem_v[SH_NKA][NDA][8][16];
 
@@ -468,11 +516,15 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
   const uint bstart = blk * s;
   if (bstart > gmax) return;
   const uint bend = min(bstart + s, gmax + 1u);
+#ifdef KV_PAGED
+  const uint first_page = slot * kv_stride / KV_PAGED;
+#else
   const int rows_h = (int)(gmax + 1u);
 
   kv_k += (size_t)slot * kv_stride * KV_HEADS * 16u;
   kv_v += (size_t)slot * kv_stride * KV_HEADS * 16u;
   kv_so += (size_t)slot * kv_stride * KV_HEADS * 8u;
+#endif
 
   const int kq_w = KV_HEADS * 16 * 4, kq_p = kq_w;
   const int so_w = KV_HEADS * 8 * 4, so_p = so_w;
@@ -513,10 +565,11 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
         const uint dh = ti & 1u;
         const uint r0 = t0 + 16u * db;
         if (r0 < bend) {
+          PAGE_OF(r0, first_page, gmax)
           uint so[8], kw[8];
-          LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so);
+          LOAD_SO16(ROWS_SO, so_w, ROWS_H, so_p, j, PAGE_ROW(r0), l, so);
           intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-              (__global void*)kv_k, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)r0), kw);
+              (__global void*)ROWS_K, kq_w, ROWS_H, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)PAGE_ROW(r0)), kw);
 #pragma unroll
           for (uint g = 0; g < 4u; ++g) {
             const uint kk = dh * 4u + g;
@@ -538,10 +591,11 @@ __kernel void muse_attn_decode_shared(__global const uint* restrict ctrl, __glob
         const uint dh = ti & 1u;
         const uint r0 = t0 + 16u * db;
         if (r0 < bend) {
+          PAGE_OF(r0, first_page, gmax)
           uint so[8], vw[8];
-          LOAD_SO16(kv_so, so_w, rows_h, so_p, j, r0, l, so);
+          LOAD_SO16(ROWS_SO, so_w, ROWS_H, so_p, j, PAGE_ROW(r0), l, so);
           intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-              (__global void*)kv_v, kq_w, rows_h, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)r0), vw);
+              (__global void*)ROWS_V, kq_w, ROWS_H, kq_p, (int2)((int)(j * 16u + dh * 8u), (int)PAGE_ROW(r0)), vw);
           const uint vso0 = so[4u + dh * 2u], vso1 = so[4u + dh * 2u + 1u];
           const float vs0 = f16_lo(vso0), vo0 = f16_hi(vso0);
           const float vs1 = f16_lo(vso1), vo1 = f16_hi(vso1);

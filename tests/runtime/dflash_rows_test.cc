@@ -23,6 +23,7 @@
 #include "check.h"
 #include "kernels/dflash_dims.h"
 #include "runtime/dflash/dflash_rows.h"
+#include "runtime/draft_deeper.h"
 
 namespace rd = runtime::dflash;
 namespace kd = kernels::dflash;
@@ -278,6 +279,39 @@ int main() {
       table[t[r]][(f[2] + r - f[0]) % ring] = taps[r];
     }
     CHECK(own == table);
+  }
+
+  // 5. a draft behind a verify goes as deep as its list has room (draft_deeper): the lists of 16 and 32 rows in 8-row
+  // blocks, each run up to its own most
+  {
+    struct Run {
+      uint32_t k;
+    };
+    constexpr rd::SeqsList kLists[] = {{kd::kSeqsRowsHalf, kd::kSeqs}, {kd::kSeqsRows, kd::kSeqs}};
+    const auto deeper = [&](std::vector<uint32_t> ks, const std::vector<uint32_t>& most) {
+      const auto rows = [&](const std::vector<Run>& runs) {
+        std::vector<uint32_t> need;
+        for (const Run& r : runs) need.push_back(r.k + 1);
+        return rd::pack_rows(need, kLists).rows;
+      };
+      std::vector<Run> runs;
+      for (const uint32_t k : ks) runs.push_back({k});
+      const uint32_t before = rows(runs);
+      runtime::draft_deeper(runs, most, rows);
+      CHECK_EQ(rows(runs), before);
+      for (size_t i = 0; i < ks.size(); ++i) {
+        CHECK(runs[i].k >= ks[i]);
+        ks[i] = runs[i].k;
+      }
+      return ks;
+    };
+    using V = std::vector<uint32_t>;
+    CHECK((deeper({3, 1}, {7, 7}) == V{7, 7}));                   // two requests: a block each
+    CHECK((deeper({1, 1}, {7, 2}) == V{7, 2}));                   // no deeper than its most
+    CHECK((deeper({3, 3, 3, 3}, {7, 7, 7, 7}) == V{3, 3, 3, 3}));   // 16 rows, all taken
+    CHECK((deeper({3, 1, 3, 1}, {7, 7, 7, 7}) == V{3, 3, 3, 3}));   // the rows two left free
+    CHECK((deeper({7, 7, 1, 1}, {7, 7, 7, 7}) == V{7, 7, 7, 7}));   // 32 rows
+    CHECK((deeper({7, 7, 7, 7, 7}, {7, 7, 7, 7, 7}) == V{7, 7, 7, 7, 7}));   // no list takes five: as asked
   }
 
   std::printf("dflash_rows_test: PASS\n");

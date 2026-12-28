@@ -72,8 +72,7 @@ inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::st
   if (seqs <= 1) return;
   if (parallel == "tp" && seqs > ri::kMaxTpSeqs)
     throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) +
-                             " requests at once; --parallel replica (a model copy on each card) up to " +
-                             std::to_string(2 * ri::kMaxSeqs));
+                             " requests at once");
   if (parallel == "replica" && seqs > 2 * ri::kMaxSeqs)
     throw std::runtime_error(n + "--parallel replica serves at most " + std::to_string(2 * ri::kMaxSeqs) +
                              " requests at once (" + std::to_string(ri::kMaxSeqs) + " a card)");

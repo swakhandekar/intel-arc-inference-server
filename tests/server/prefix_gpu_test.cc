@@ -1,5 +1,5 @@
 // cached against cold on the card. The request path
-// (server::PrefixSession over EngineAdapter over the real runtime::Engine, no HTTP) runs a
+// (server::Scheduler over PrefixSlots over EngineAdapter over the real runtime::Engine, no HTTP) runs a
 // multi-turn sequence; its last turn's first 32 greedy tokens and their logits rows are
 // judged against a cold run of the same final prompt (reset() + one full prefill), under
 // the golden gate's tie-aware rule with the COLD run as the reference: a row whose
@@ -12,7 +12,7 @@
 // Sequences (L = long32k.ids, C = the golden code prompt's ids repeated):
 //   a  turn 2 = turn 1's prompt L[0:3000] + its 64 generated ids + L[3000:3700]: continue
 //   b  turn 2 = L[0:3000] + C[0:700] (turn 1's generated ids dropped): restore at 2999,
-//      the prompt-end snapshot (PrefixSession feeds a prompt's last id by one decode replay,
+//      the prompt-end snapshot (with the split a prompt's last id goes through one decode replay,
 //      so the snapshot sits at len - 1)
 //   c  turn 1 L[0:6000]; turn 2 = L[0:5000] + C[0:700]: mid-block, restore at 4096
 //   d  turn 1 L[0:6000]; turn 2 = L[0:4096] + C[0:700]: on the block boundary, 4096
@@ -30,7 +30,7 @@
 //      one full prefill -- what the split alone costs.
 // argv: [1] snapshot, [2] prompts dir, [3] backend l0 | l0-int8 (default: the build's),
 //       [4] near-tie flips allowed per sequence (default 1 on l0-int8, else 0),
-//       [5] split: 1 = PrefixSession's opt-in split_last (the plans above), 0 = the default
+//       [5] split: 1 = --prefix-split-last (the plans above), 0 = the default
 //           (b restores at 3000 on l0-int8 and at 2944 on l0, whose prompt pass is continued only from
 //           the prompt's grid point, the last multiple of 64 at least 8 positions before turn 1's end; f and h
 //           whole at 3500; g splits the prefill where b restores, with no replay).
@@ -38,13 +38,14 @@
 //           and builds EngineAdapter with --mtp K (C2 with MTP on). The turns
 //           still decode by step(), so the rows compared are the same; what changes is
 //           the engine: prefill fills the head's KV and the snapshots carry it.
-//       --chunk-cap 4096 anywhere (tests/chunk_cap_arg.h): the same sequences at 4096-row chunks
-// the hook every 4096 positions.
+//       --chunk-cap 4096 anywhere (tests/chunk_cap_arg.h): the same sequences at 4096-row chunks,
+// a snapshot point every 4096 positions.
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,12 +53,14 @@
 #include "check.h"
 #include "chunk_cap_arg.h"
 #include "cli/serve_adapters.h"
+#include "engine_slots.h"
 #include "forced_judge.h"
 #include "golden_common.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "loader/loader.h"
 #include "model/qwen35.h"
+#include "request_path.h"
 #include "runtime/engine.h"
 #include "runtime/prefill/attn.h"
 #include "runtime/prefill/backend.h"
@@ -124,22 +127,16 @@ struct Rig {
   }
 };
 
-// One request through the cache: begin, n greedy steps, the request-end snapshot.
-Ids turn(server::PrefixSession& s, EngineAdapter& ad, const Ids& prompt, uint32_t n,
-         server::PrefixSession::Report* rep = nullptr) {
-  const auto r = s.begin(prompt, g_split);
+// One request through the cache; `before` as RequestPath::turn's.
+Ids turn(RequestPath& s, const Ids& prompt, uint32_t n, server::PrefixReport* rep = nullptr,
+         const std::function<void(size_t)>& before = {}) {
+  const RequestPath::Turn t = s.turn(prompt, n, before, g_split);
+  const server::PrefixReport& r = t.report;
   if (rep) *rep = r;
   std::printf("    turn of %zu ids: %s at %u, kv %.1f MB, restore %.1f ms, prefill %.1f ms,"
               " store %.1f ms\n", prompt.size(), server::plan_kind_name(r.kind), r.restart,
               r.kv_bytes / 1e6, r.restore_ms, r.prefill_ms, r.store_ms);
-  Ids out;
-  server::Sampling greedy;
-  for (uint32_t i = 0; i < n; ++i) {
-    out.push_back(ad.step(greedy));
-    s.fed(out.back());
-  }
-  s.end();
-  return out;
+  return t.ids;
 }
 
 struct Seq {
@@ -155,7 +152,7 @@ bool run_seq(Rig& rig, const Seq& want, const Ids& L, const Ids& C, uint32_t all
   rig.eng.reset();
   Ids final_prompt, cand_tok, turn1_gen;
   std::vector<std::vector<float>> cand_rows;
-  server::PrefixSession::Report rep;
+  server::PrefixReport rep;
   if (want.name[0] == 'g') {
     // The control for b: no cache, the same final prompt prefilled as two calls split at
     // b's restore point -- the chunking difference alone, judged the same way.
@@ -177,39 +174,32 @@ bool run_seq(Rig& rig, const Seq& want, const Ids& L, const Ids& C, uint32_t all
       cand_tok.push_back(rig.ad.step(greedy));
     }
   } else {
-    server::PrefixSession s(rig.ad, rig.alloc.size(), &rig.alloc);
+    EngineSlots slots(rig.ad);
+    slots.chunk_cap = rig.eng.prefill_chunk_cap();
+    RequestPath s(slots, rig.alloc.size(), &rig.alloc);
     const char n = want.name[0];
     if (n == 'a' || n == 'b') {
       const Ids t1 = slice(L, 0, 3000);
-      const Ids g1 = turn(s, rig.ad, t1, 64);
+      const Ids g1 = turn(s, t1, 64);
       final_prompt = n == 'a' ? cat(cat(t1, g1), slice(L, 3000, 3700)) : cat(t1, slice(C, 0, 700));
     } else if (n == 'c' || n == 'd') {
-      (void)turn(s, rig.ad, slice(L, 0, 6000), 32);
+      (void)turn(s, slice(L, 0, 6000), 32);
       final_prompt = cat(slice(L, 0, n == 'c' ? 5000 : 4096), slice(C, 0, 700));
     } else if (n == 'e') {
       const Ids t1 = slice(L, 0, 5000);
-      const Ids g1 = turn(s, rig.ad, t1, 64);
-      (void)turn(s, rig.ad, slice(L, 20000, 20300), 16);
+      const Ids g1 = turn(s, t1, 64);
+      (void)turn(s, slice(L, 20000, 20300), 16);
       final_prompt = cat(cat(t1, g1), slice(L, 5000, 5700));
     } else {
       const Ids t1 = slice(L, 0, 3500);
-      turn1_gen = turn(s, rig.ad, t1, kGen);
-      if (n == 'f') (void)turn(s, rig.ad, slice(L, 20000, 20300), 8);
+      turn1_gen = turn(s, t1, kGen);
+      if (n == 'f') (void)turn(s, slice(L, 20000, 20300), 8);
       final_prompt = t1;
     }
-    rep = s.begin(final_prompt, g_split);
-    std::printf("    final turn of %zu ids: %s at %u, kv %.1f MB, restore %.1f ms, prefill %.1f"
-                " ms, store %.1f ms\n", final_prompt.size(), server::plan_kind_name(rep.kind),
-                rep.restart, rep.kv_bytes / 1e6, rep.restore_ms, rep.prefill_ms, rep.store_ms);
-    server::Sampling greedy;
-    for (uint32_t p = 0; p < kGen; ++p) {
-      // With the split the last prompt id was a decode replay; without it row 0 is the
-      // prefill's.
-      cand_rows.push_back(rig.row(p == 0 && !g_split));
-      cand_tok.push_back(rig.ad.step(greedy));
-      s.fed(cand_tok.back());
-    }
-  }   // the session (and its block hook) ends here; the cold run has no hook
+    // With the split the last prompt id was a decode replay; without it row 0 is the
+    // prefill's.
+    cand_tok = turn(s, final_prompt, kGen, &rep, [&](size_t p) { cand_rows.push_back(rig.row(p == 0 && !g_split)); });
+  }
   bool ok = rep.kind == want.kind && rep.restart == want.restart;
   if (!ok)
     std::printf("  ** plan %s at %u, expected %s at %u **\n", server::plan_kind_name(rep.kind),
@@ -333,7 +323,7 @@ bool run_seq(Rig& rig, const Seq& want, const Ids& L, const Ids& C, uint32_t all
 }  // namespace
 
 int main(int argc, char** argv) {
-  // At 4096-row chunks the hook runs every 4096 positions; f's and h's prompt-end snapshot is there all the same.
+  // At 4096-row chunks the snapshot points are 4096 positions apart; f's and h's prompt-end snapshot is there all the same.
   b70test::take_chunk_cap_arg(argc, argv);
   const std::string snap = argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
   golden::load_end_of_turn(snap);

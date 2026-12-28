@@ -125,8 +125,8 @@ int main() {
   std::normal_distribution<float> nd(0.0f, 1.0f);
   size_t bad = 0;
   for (const Case c : {Case{true, 9000}, Case{true, 700}, Case{false, 3000}}) {
-    const uint32_t tgt = c.sliding ? 34 : 256;
-    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T256_Q32KV2_F";
+    const uint32_t tgt = c.sliding ? 34 : 128;
+    const std::string sfx = c.sliding ? "T34_Q32KV2_W2048_R8192" : "T128_Q32KV2_F";
     const uint32_t rows = c.sliding ? RING : c.pos + 1, lo = c.sliding && c.pos + 1 > WINDOW ? c.pos + 1 - WINDOW : 0;
     // q: bf16 (head norm x 3.87 makes them O(4)); K, V: bf16 of unit scale
     std::vector<uint16_t> qv(QH * HD);
@@ -462,15 +462,15 @@ int main() {
   }
 
   // A global layer's rows at 2, 4, 8 and 16 rows against the one-row binary, every output bit: one card (32 / 2 heads,
-  // 256 key blocks) and a card of two (16 / 1 heads, 512 blocks), at depths on both sides of where a row's block
-  // grows past 32 keys (8,192 keys in 256 blocks, 16,384 in 512), rows in a run of positions and rows of several
+  // 128 key blocks of at least 128 keys) and a card of two (16 / 1 heads, the same blocks), at depths on both sides of
+  // where a row's block grows past 128 keys (16,384), rows in a run of positions and rows of several
   // requests (each row its own position); both entries, a row a work-group and the list a work-group.
   struct RowCase {
     uint32_t tgt, qh, kvh;
     const char* tag;
   };
-  for (const RowCase& rc : {RowCase{256u, 32u, 2u, "Q32KV2"}, RowCase{512u, 16u, 1u, "Q16KV1"}}) {
-    // 132,096: blocks of 544 keys in 256 blocks and 288 in 512, longer than the 64 or 128 keys the list a work-group
+  for (const RowCase& rc : {RowCase{128u, 32u, 2u, "Q32KV2"}, RowCase{128u, 16u, 1u, "Q16KV1"}}) {
+    // 132,096: blocks of 1,056 keys, longer than the 64 or 128 keys the list a work-group
     // unpacks at a time, so its loop refills and carries the softmax state over.
     for (const uint32_t POS : {600u, 2100u, 8184u, 9000u, 16376u, 40000u, 132096u}) {
       const uint32_t tgt = rc.tgt, qh = rc.qh, kvh = rc.kvh, kMaxRows = 16;
@@ -537,7 +537,7 @@ int main() {
       std::vector<std::vector<uint16_t>> one(kMaxRows);
       for (uint32_t r = 0; r < kMaxRows; ++r) one[r] = run(1, 1, {r}, POS + r, nullptr);
       size_t rows_bad = 0, shared_lists = 0;
-      const auto blk = [&](uint32_t len) { return std::max(32u, ((len + tgt - 1u) / tgt + 31u) & ~31u); };
+      const auto blk = [&](uint32_t len) { return std::max(128u, ((len + tgt - 1u) / tgt + 31u) & ~31u); };
       for (const uint32_t M : {2u, 4u, 8u, 16u}) {
         std::vector<uint32_t> ident(M), rev(M), rev_pos(M);
         for (uint32_t i = 0; i < M; ++i) {

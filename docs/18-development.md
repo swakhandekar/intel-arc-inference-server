@@ -25,7 +25,7 @@ The binary is in the release tarball and the Docker image, and at `build/src/cli
 | `--spec auto\|off\|mtp\|dflash`, `--spec-max K` | `off` | the drafter and its most tokens a round, as in the server ([17-running-models.md](17-running-models.md#b70-serve-flags)) |
 | `--draft-model PATH` | - | the drafter for `--spec dflash`: DFlash 2 or DSpine for Qwen3.8-27B, DFlash 2 for Inkling 2 Mini |
 | `--max-len L\|auto` | `16384` | the context length, prompt plus output; `auto` is the largest that fits, and the default for Inkling 2 Mini |
-| `--parallel auto\|1\|tp` | `auto` | one card, or tensor parallel over two ([17-running-models.md](17-running-models.md#two-cards)) |
+| `--parallel auto\|1\|tp` | `auto` | `tp`, tensor parallel over two cards, where two are there; `1`: one card ([17-running-models.md](17-running-models.md#two-cards)) |
 | `--max-num-seqs N` | `1` | Qwen3.8-Flash-Next: allocate the state of N requests, as the server does, and run one |
 | `--kv-cache bf16\|int8` | `bf16` | the format of the KV cache |
 | `--prefill-backend l0\|l0-int8` | `l0` | the format of the prompt pass ([16-int8-prefill.md](16-int8-prefill.md)) |
@@ -76,6 +76,10 @@ ctest --test-dir build -L host --output-on-failure
 `.github/workflows/host-tests.yml` runs them on every push to `main` and every pull request, in the Dockerfile's
 `toolchain` stage. The tests that decode WebP need libwebp 7 and are reported as skipped without it. A new test that needs
 no device is added to the `B70_HOST_TESTS` list at the end of `tests/CMakeLists.txt`.
+
+`engine_features_test` prints which features each model has in each mode, for one request and several, with the reason for
+every no. It does not compile while an engine adapter leaves a call of the server's interfaces to its default without a
+reason, or while a cell of the table is empty: a feature is built for every model and mode, or says there why not.
 
 Tests that need a GPU fail on a machine without one, and are reported as skipped when `CI` was set at configure time.
 Tests that need model files or reference data are skipped when those are absent (`B70_DATA`,

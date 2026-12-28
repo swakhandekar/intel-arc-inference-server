@@ -10,6 +10,7 @@
 #include "model/dflash.h"
 #include "runtime/dflash/dflash_control.h"
 #include "runtime/dflash/dflash_sizes.h"
+#include "runtime/dflash/pair_host.h"
 
 // the DFlash drafter's device buffers, allocated exactly as runtime::dflash::sizes() says (the
 // planner's formula; dflash_sizes.h lists every buffer and its layout). Owned beside the drafter's weights; the draft
@@ -82,6 +83,20 @@ struct DFlashBuffers {
   // shared page migrates between the host's write and the card's read (90 us a table).
   [[=gs::Outside("host memory: the host's images of the batched lists' row tables")]]
   std::unique_ptr<l0::Mem> seqs_host, proj_seqs_host;
+  // A TP half past kSeqs sessions: the second group's seqs_host, cand_host and unary_host, so both groups' draft lists
+  // run before either's merge. The first group's list then also writes hid (its rows' selector projection), which its
+  // tail reads: x holds the second's rows by then.
+  [[=gs::Outside("host memory: the second group's images of the row table and of the candidates")]]
+  std::unique_ptr<l0::Mem> seqs_host1, cand_host1, unary_host1;
+  // DFlash 2: its candidates scored after any sender, on the host; on where the target verifies draft trees
+  PairHost pairs;
+  uint32_t hid_slices() const {   // the slices of the selector's projection in `hid`
+    return uint32_t(sz.hid / (size_t(draft_rows) * desc.sel_rank * 4));
+  }
+  // The scores' keeping begins, before the draft lists are captured: `pred` / `succ` the selector's codebooks.
+  void keep_pairs(l0::Context& ctx, const l0::Mem& pred, const l0::Mem& succ) {
+    pairs.keep(ctx, pred.ptr(), succ.ptr(), desc.vocab, desc.sel_rank, sz.hid);
+  }
 
   DFlashCtl* ctl() const { return (dctl_host ? *dctl_host : dctl).as<DFlashCtl>(); }
   const DFlashDraftOut* readback() const { return (out_host ? *out_host : out).as<DFlashDraftOut>(); }

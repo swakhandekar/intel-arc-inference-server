@@ -595,9 +595,33 @@ const ojson& tool_parameters(const ojson& fn) {
   return fn.contains("parameters") ? fn.at("parameters") : kEmpty;
 }
 
-// Qwen XML: one strict tool's parameters, each `<parameter=KEY>\nVALUE\n</parameter>\n` in the schema's order. With
-// `tool` (its name) the log names each parameter with a length limit that is not enforced.
-uint32_t qwen_params(Compiler& c, Grammar& g, const ojson& params, const std::string& at, const std::string& tool = "") {
+// How a call writes a parameter: the texts around its name, and the one that closes its value.
+struct ParamSyntax {
+  std::string open, named, close;
+  bool escaped = false;   // the name's & < > " ' as entities
+};
+const ParamSyntax kQwenParam = {"<parameter=", ">\n", "\n</parameter>"};
+const ParamSyntax kMuseParam = {"<atem:parameter name=\"", "\">", "</atem:parameter>", true};
+
+std::string attribute(const std::string& name) {
+  std::string out;
+  for (const char ch : name) {
+    switch (ch) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      default: out += ch;
+    }
+  }
+  return out;
+}
+
+// One strict tool's parameters, each written as `syntax` has it and a newline, in the schema's order. With `tool` (its
+// name) the log names each parameter with a length limit that is not enforced.
+uint32_t call_params(Compiler& c, Grammar& g, const ojson& params, const std::string& at, const ParamSyntax& syntax,
+                     const std::string& tool = "") {
   if (!params.is_object()) c.refuse(at, "a tool's parameters must be an object schema");
   std::set<std::string> required;
   if (const auto it = params.find("required"); it != params.end() && it->is_array())
@@ -608,14 +632,14 @@ uint32_t qwen_params(Compiler& c, Grammar& g, const ojson& params, const std::st
   if (const auto it = params.find("properties"); it != params.end() && it->is_object()) {
     for (const auto& [key, sub] : it->items()) {
       const std::string where = at + "/properties/" + key;
-      std::vector<Elem> p = g.lit("<parameter=" + key + ">\n");
+      std::vector<Elem> p = g.lit(syntax.open + (syntax.escaped ? attribute(key) : key) + syntax.named);
       // A parameter the call parser reads as text (server::convert_value: its schema allows a string and at most
       // null, by "type", "enum", "const", "anyOf", "$ref" ...) is written as raw text; any other as a JSON literal,
       // which the parser reads as JSON.
       if (const auto form = text_form(json(sub), root)) {
         // raw text up to the close: the values the schema lists as their raw texts (a null as `null`), else any text
         // of the string's minLength to maxLength characters, or `null` where the schema allows null
-        const std::string stop = "\n</parameter>";
+        const std::string& stop = syntax.close;
         std::vector<std::string> raw;
         if (form->listed)
           for (const std::string& text : *form->listed) raw.push_back(text + stop);
@@ -648,7 +672,7 @@ uint32_t qwen_params(Compiler& c, Grammar& g, const ojson& params, const std::st
         p.push_back(g.byte('\n'));
       } else {
         p.push_back(Grammar::ref(c.value(sub, where)));
-        const std::vector<Elem> close = g.lit("\n</parameter>\n");
+        const std::vector<Elem> close = g.lit(syntax.close + "\n");
         p.insert(p.end(), close.begin(), close.end());
       }
       const uint32_t r = g.add_rule();
@@ -724,11 +748,169 @@ void read_strict_tools(const ojson& tools, StructuredOutput& out) {
     check_schema(params, true, where);
     const auto g = std::make_shared<Grammar>();
     Compiler c(*g, params, true, where);
-    g->set_root(qwen_params(c, *g, params, ""));
+    g->set_root(call_params(c, *g, params, "", kQwenParam));
     finish(g, where);
     out.strict_tools.push_back(fn->at("name").get<std::string>());
   }
 }
+
+namespace {
+// A call written as JSON: {"name": NAME, `args_key`: ARGS}, the arguments held to the tool's schema where it is strict.
+std::vector<Elem> json_call(Compiler& c, Grammar& g, const ojson& fn, const std::string& args_key, bool strict) {
+  const std::string name = fn.at("name").get<std::string>();
+  const Elem ws = Grammar::ref(c.ws());
+  std::vector<Elem> e = {g.byte('{'), ws};
+  const auto put = [&](const std::string& text) {
+    const std::vector<Elem> l = g.lit(text);
+    e.insert(e.end(), l.begin(), l.end());
+    e.push_back(ws);
+  };
+  put("\"name\"");
+  put(":");
+  put(ojson(name).dump());
+  put(",");
+  put("\"" + args_key + "\"");
+  put(":");
+  Compiler tc(g, tool_parameters(fn), true, "tools." + name + ".parameters");
+  e.push_back(Grammar::ref(strict ? tc.value(tool_parameters(fn), "") : c.any_value()));
+  e.push_back(ws);
+  e.push_back(g.byte('}'));
+  return e;
+}
+
+// A reply of messages (CallSyntax::MuseMessages, InklingBlocks), from where the prompt ended. `first` is a message
+// before any call, `later` one after a call; both begin behind the marker (Muse: and the role) that opens a message.
+uint32_t message_reply(Compiler& c, Grammar& g, const OutputSpec& spec) {
+  const OutputMarkers& mk = spec.markers;
+  const bool muse = spec.calls == CallSyntax::MuseMessages, json = spec.out.json;
+  const bool must = spec.calls_allowed && spec.call_required;
+  std::vector<uint32_t> stop = mk.eos;
+  for (const auto& m : {mk.start, mk.end, mk.message, mk.invoke})
+    if (m) stop.push_back(*m);
+  const Elem eos = g.marker(mk.eos), end = g.marker({*mk.end}), free = g.free(stop);
+  const uint32_t first = g.add_rule(), later = g.add_rule();
+  // the next message after one that ended (Muse: the end marker is this rule's, an <|eot|> may stand in its place)
+  const auto next = [&](uint32_t message) {
+    std::vector<Elem> e;
+    if (muse) e.push_back(end);
+    e.push_back(g.marker({*mk.start}));
+    if (muse)
+      for (const Elem x : g.lit("assistant")) e.push_back(x);
+    e.push_back(Grammar::ref(message));
+    return g.seq(e);
+  };
+  const uint32_t to_first = next(first), to_later = next(later);
+  // what follows a message that is neither the JSON answer nor a call: the reply may end there unless it owes one
+  const uint32_t open_end = g.add_rule(), after_call = g.add_rule();
+  g.alt(open_end, {Grammar::ref(to_first)});
+  if (!json && !must) g.alt(open_end, {eos});
+  g.alt(after_call, {Grammar::ref(to_later)});
+  g.alt(after_call, {eos});
+  if (muse) g.alt(after_call, {end, eos});
+
+  enum class Kind { Reasoning, Commentary, Answer };
+  const auto opened = [&](Kind kind) {
+    if (!muse) return std::vector<Elem>{g.marker({kind == Kind::Reasoning ? *mk.thinking : *mk.text})};
+    std::vector<Elem> e = g.lit(kind == Kind::Reasoning ? " to=self" : kind == Kind::Answer ? " to=user" : " to=commentary");
+    e.push_back(g.marker({*mk.message}));
+    return e;
+  };
+  const auto message = [&](std::vector<Elem> head, uint32_t after) {
+    head.push_back(free);
+    if (!muse) head.push_back(end);
+    head.push_back(Grammar::ref(after));
+    return head;
+  };
+  for (const auto& [rule, after] : {std::pair{first, open_end}, std::pair{later, after_call}}) {
+    g.alt(rule, message(opened(Kind::Reasoning), after));
+    if (json) continue;
+    if (muse) g.alt(rule, message(opened(Kind::Commentary), after));
+    if (rule == later || !must) g.alt(rule, message(opened(Kind::Answer), after));
+  }
+  const uint32_t root = g.add_rule();
+  if (json) {
+    const Elem lead = Grammar::ref(c.ws_bounded(8));
+    std::vector<Elem> e = {lead, Grammar::ref(spec.out.schema.is_null() ? c.any_object() : c.value(spec.out.schema, "")),
+                           lead};
+    if (!muse) e.push_back(end);
+    e.push_back(eos);
+    const uint32_t answer = g.seq(e);
+    std::vector<Elem> head = opened(Kind::Answer);
+    head.push_back(Grammar::ref(answer));
+    g.alt(first, head);
+    if (spec.in_answer) g.alt(root, {Grammar::ref(answer)});
+  } else if (spec.in_answer) {
+    g.alt(root, message({}, open_end));
+  }
+
+  if (spec.calls_allowed && spec.tools.is_array()) {
+    const uint32_t call = g.add_rule();   // a call behind what opens its message, up to the message's end
+    std::vector<std::string> begun;       // the texts a message may begin with
+    if (muse) begun = {" to=self", " to=commentary"};
+    const auto name_of = [](const ojson& fn) { return fn.at("name").get<std::string>(); };
+    const auto add = [&](const std::string& to, const ojson* strict) {
+      begun.push_back((muse ? " to=" : "") + to);
+      std::vector<Elem> e = g.lit(begun.back());
+      e.push_back(g.marker({muse ? *mk.message : *mk.invoke}));
+      if (!strict) {
+        e.push_back(free);
+      } else if (muse) {
+        const auto put = [&](const std::string& text) {
+          for (const Elem x : g.lit(text)) e.push_back(x);
+        };
+        Compiler tc(g, tool_parameters(*strict), true, "tools." + to + ".parameters");
+        put("<atem:function_calls>\n<atem:invoke name=\"" + attribute(to) + "\">\n");
+        e.push_back(Grammar::ref(call_params(tc, g, tool_parameters(*strict), "", kMuseParam, to)));
+        put("</atem:invoke>\n</atem:function_calls>");
+        e.push_back(Grammar::ref(c.ws_bounded(4)));
+      } else {
+        const Elem ws = Grammar::ref(c.ws_bounded(4));
+        e.push_back(ws);
+        for (const Elem x : json_call(c, g, *strict, "args", true)) e.push_back(x);
+        e.push_back(ws);
+      }
+      if (!muse) e.push_back(end);
+      g.alt(call, e);
+    };
+    for (const ojson& t : spec.tools) {
+      const ojson* fn = tool_function(t);
+      if (!fn) continue;
+      if (muse && t.contains("type") && t.at("type") == "namespace") {   // its members are the recipients
+        if (t.contains("tools") && t.at("tools").is_array())
+          for (const ojson& inner : t.at("tools"))
+            if (const ojson* member = tool_function(inner)) add(name_of(*fn) + "." + name_of(*member), nullptr);
+        continue;
+      }
+      const bool strict = std::ranges::find(spec.out.strict_tools, name_of(*fn)) != spec.out.strict_tools.end();
+      add(name_of(*fn), strict ? fn : nullptr);
+    }
+    g.alt(first, {Grammar::ref(call), Grammar::ref(after_call)});
+    g.alt(later, {Grammar::ref(call), Grammar::ref(after_call)});
+    if (must) {   // the server closes a message the model has begun as an empty one before it writes the call
+      const uint32_t empty = g.add_rule();
+      g.alt(empty, muse ? std::vector<Elem>{Grammar::ref(to_first)} : std::vector<Elem>{end, Grammar::ref(to_first)});
+      if (muse) g.alt(empty, {g.marker({*mk.message}), Grammar::ref(to_first)});
+      for (const std::string& text : begun) {
+        uint32_t rest = empty;
+        for (size_t i = text.size(); i-- > 0;) {
+          const uint32_t from = g.add_rule();
+          g.alt(from, {g.byte(static_cast<unsigned char>(text[i])), Grammar::ref(rest)});
+          if (i != 0) g.alt(from, {Grammar::ref(empty)});
+          rest = from;
+        }
+        g.alt(first, {Grammar::ref(rest)});
+      }
+    }
+    if (spec.in_answer) {   // the answer's message closed empty, or (Inkling) the call written into it
+      if (muse) g.alt(root, {Grammar::ref(to_first)});
+      else g.alt(root, {end, Grammar::ref(to_first)});
+      if (!muse) g.alt(root, {Grammar::ref(call), Grammar::ref(after_call)});
+    }
+  }
+  if (!spec.in_answer) g.alt(root, {Grammar::ref(muse ? first : to_first)});
+  return root;
+}
+}  // namespace
 
 std::string output_grammar_key(const OutputSpec& s) {
   ojson k = {{"json", s.out.json},
@@ -740,9 +922,12 @@ std::string output_grammar_key(const OutputSpec& s) {
              {"call_required", s.call_required},
              {"starts_thinking", s.starts_thinking},
              {"opens_thinking", s.opens_thinking},
+             {"in_answer", s.in_answer},
              {"eos", s.markers.eos}};
   for (const auto& [name, m] : {std::pair{"think_open", s.markers.think_open}, {"think_close", s.markers.think_close},
-                                {"call_open", s.markers.call_open}, {"call_close", s.markers.call_close}})
+                                {"call_open", s.markers.call_open}, {"call_close", s.markers.call_close},
+                                {"start", s.markers.start}, {"end", s.markers.end}, {"message", s.markers.message},
+                                {"thinking", s.markers.thinking}, {"text", s.markers.text}, {"invoke", s.markers.invoke}})
     k[name] = m ? ojson(*m) : ojson(nullptr);
   // the strict tools' names and schemas (the rest of the tools only by name)
   ojson tools = ojson::array();
@@ -763,6 +948,11 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
   const ojson& root_schema = spec.out.json && !spec.out.schema.is_null() ? spec.out.schema : kNull;
   Compiler c(*g, root_schema, spec.out.strict, "response_format.json_schema.schema");
   const OutputMarkers& mk = spec.markers;
+  if (spec.calls == CallSyntax::MuseMessages || spec.calls == CallSyntax::InklingBlocks) {
+    g->set_root(message_reply(c, *g, spec));
+    finish(g, "the request's schemas", grammar::Matcher::kMaxStacks);
+    return g;
+  }
   const uint32_t lead = c.ws_bounded(8);
 
   // one call after its open marker
@@ -790,7 +980,7 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
         std::vector<Elem> e = g->lit(name + ">");
         if (strict(*fn)) {
           e.push_back(g->byte('\n'));
-          e.push_back(Grammar::ref(qwen_params(tc, *g, tool_parameters(*fn), "", name)));
+          e.push_back(Grammar::ref(call_params(tc, *g, tool_parameters(*fn), "", kQwenParam, name)));
           const std::vector<Elem> end = g->lit("</function>");
           e.insert(e.end(), end.begin(), end.end());
           e.push_back(Grammar::ref(tail_ws));
@@ -804,29 +994,12 @@ std::shared_ptr<const grammar::Grammar> output_grammar(const OutputSpec& spec) {
       e.push_back(Grammar::ref(names));
       g->alt(call, e);
     } else {   // hermes JSON: {"name": NAME, "arguments": ARGS}
-      const uint32_t names = g->add_rule();
-      const uint32_t ws = c.ws();
-      for (const ojson* fn : fns) {
-        const std::string name = fn->at("name").get<std::string>();
-        Compiler tc(*g, tool_parameters(*fn), true, "tools." + name + ".parameters");
-        std::vector<Elem> e = g->lit(ojson(name).dump());
-        e.push_back(Grammar::ref(ws));
-        e.push_back(g->byte(','));
-        e.push_back(Grammar::ref(ws));
-        const std::vector<Elem> args = g->lit("\"arguments\"");
-        e.insert(e.end(), args.begin(), args.end());
-        e.push_back(Grammar::ref(ws));
-        e.push_back(g->byte(':'));
-        e.push_back(Grammar::ref(ws));
-        e.push_back(Grammar::ref(strict(*fn) ? tc.value(tool_parameters(*fn), "") : c.any_value()));
-        g->alt(names, e);
-      }
-      std::vector<Elem> e = {Grammar::ref(lead), g->byte('{'), Grammar::ref(ws)};
-      const std::vector<Elem> nm = g->lit("\"name\"");
-      e.insert(e.end(), nm.begin(), nm.end());
-      for (const Elem x : {Grammar::ref(ws), g->byte(':'), Grammar::ref(ws), Grammar::ref(names), Grammar::ref(ws),
-                           g->byte('}'), Grammar::ref(c.ws_bounded(4)), close})
-        e.push_back(x);
+      std::vector<Elem> e = {Grammar::ref(lead)};
+      const uint32_t body = g->add_rule();
+      for (const ojson* fn : fns) g->alt(body, json_call(c, *g, *fn, "arguments", strict(*fn)));
+      e.push_back(Grammar::ref(body));
+      e.push_back(Grammar::ref(c.ws_bounded(4)));
+      e.push_back(close);
       g->alt(call, e);
     }
   }

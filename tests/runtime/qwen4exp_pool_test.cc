@@ -524,6 +524,53 @@ int failed_crossing(E& e, const Ids& p0, const Ids& p1, uint32_t card) {
   return bad;
 }
 
+// A pass of two requests of which one head is never read (its caller failed before it): the next call runs, the unread
+// request goes on only after its reset, and one that starts anew first is not refused for it.
+template <class E>
+int unread_head(E& e, const Ids& p0, const Ids& p1) {
+  using In = typename E::PrefillRunIn;
+  const std::vector<In> both = {{0, p0.data(), uint32_t(p0.size()), true}, {1, p1.data(), uint32_t(p1.size()), true}};
+  const auto lone = [&](uint32_t r) {
+    e.select(r);
+    e.reset();
+    e.prefill_runs(std::span(&both[r], 1));
+    e.prefill_head(r);
+    return e.generate(8);
+  };
+  const auto refused = [&](uint32_t r) {
+    e.select(r);
+    try {
+      e.generate(1);
+    } catch (const std::exception& ex) {
+      return std::string(ex.what()).find("reset() first") != std::string::npos;
+    }
+    return false;
+  };
+  const Ids want0 = lone(0), want1 = lone(1);
+  int bad = 0;
+  for (const bool anew : {false, true}) {   // the unread request untouched, or reset, before the next call
+    for (uint32_t r : {1u, 0u}) {
+      e.select(r);
+      e.reset();
+    }
+    e.prefill_runs(both);
+    e.prefill_head(0);
+    if (anew) {
+      e.select(1);
+      e.reset();
+    }
+    bad += lone(0) != want0;
+    bad += refused(1) == anew;
+    bad += lone(1) != want1;
+  }
+  std::printf("a prompt head never read: the next call runs, its request waits for a reset%s\n", bad ? " - FAILED" : "");
+  for (uint32_t r : {1u, 0u}) {
+    e.select(r);
+    e.reset();
+  }
+  return bad;
+}
+
 // B8 (the file comment): request 0's p0 with its point at s, request 1's p1 beside it (first when `first1`).
 template <class E>
 int snap_case(E& e, const Ids& p0, const Ids& p1, uint32_t s, bool first1) {
@@ -702,6 +749,7 @@ int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, co
   if (n >= 2) {
     if constexpr (requires { e->fail_crossing(0u); })
       for (uint32_t card : {0u, 1u}) bad += failed_crossing(*e, head(0, 200), head(1, 300), card);
+    bad += unread_head(*e, head(0, 200), head(1, 300));
     bad += snap_case(*e, head(0, 200), head(1, 300), 192, false);
     bad += snap_case(*e, head(0, 2100), head(1, 300), 2048, false);
     bad += snap_alone(*e, head(0, 200), 192);
