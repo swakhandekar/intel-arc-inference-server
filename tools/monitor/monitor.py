@@ -358,10 +358,13 @@ def render(samples, color=False, url=None, width=80, height=24, error=None, froz
     # The requests that ended most recently, newest first. The rows are capped so the
     # whole frame still fits the terminal's height.
     recent = snapshot.get("recent") or []
+    grid_rows = (len(panels) + cols - 1) // cols
     slots_lines = (1 + len(rows)) if rows else 0
-    # The error banner, header, state, the panel grid (two rows of five lines), the
-    # three footers, and the recent header when there is anything to list.
-    fixed = 15 + (1 if error else 0) + slots_lines + (1 if recent else 0)
+    # The fixed part of the frame: the error banner, the header, the state line, the panel grid
+    # (grid_rows rows of five lines each: the width picks the columns, so one, two or three
+    # grid rows), the slots table, the recent header when there is anything to list, and the
+    # three footers.
+    fixed = 5 * grid_rows + 5 + (1 if error else 0) + slots_lines + (1 if recent else 0)
     budget = max(0, min(10, height - fixed))
     if recent and budget > 0:
         lines.append(_paint("  " + _row([h for h, _, _ in _RECENT_COLS], _RECENT_COLS, color=color), "dim", color))
