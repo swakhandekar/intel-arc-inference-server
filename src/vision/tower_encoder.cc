@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <format>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/host_memory.h"
 #include "runtime/vision/vision_tower.h"
 #include "server/sha256.h"
 #include "vision/image.h"
@@ -46,10 +48,22 @@ struct Kept {
 
 class TowerEncoder : public Encoder {
  public:
-  TowerEncoder(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_pixels, uint32_t min_pixels)
+  TowerEncoder(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_pixels, uint32_t min_pixels,
+               bool host_weights = false)
       : cfg_(configure(processor_config(snapshot_dir), max_pixels, min_pixels)),
         desc_(checked_desc(snapshot_dir, cfg_)),
-        tower_(ctx, snapshot_dir, desc_, cfg_.max_pixels / (cfg_.patch * cfg_.patch)) {
+        tower_(ctx, snapshot_dir, desc_, cfg_.max_pixels / (cfg_.patch * cfg_.patch), host_weights) {
+    // --vision-placement host needs host memory for the weights, in this process: refuse here, not at
+    // the first encode, when it cannot hold them (VisionSide::check_host_room's in-process twin).
+    if (host_weights) {
+      const size_t weights = runtime::vision::weight_bytes(desc_);
+      const common::HostMemory m = common::host_memory();
+      if (m.known && m.available < weights)
+        throw std::runtime_error("--vision-placement host: the vision tower's weights take " +
+                                 std::format("{:.2f}", double(weights) / 1e9) + " GB of host memory, " +
+                                 std::format("{:.2f}", double(m.available) / 1e9) + " GB is available; free host "
+                                 "memory or drop --vision-placement host");
+    }
     caps_.name = "qwen-vit";
     caps_.hidden = desc_.out_hidden;
     caps_.merge = cfg_.merge;
@@ -58,6 +72,7 @@ class TowerEncoder : public Encoder {
     caps_.temporal_patch = cfg_.temporal_patch;
     caps_.model_id = snapshot_identity(snapshot_dir);
     caps_.processor_id = processor_identity(cfg_);
+    caps_.placement = host_weights ? "host" : "gpu";
   }
 
   const Capabilities& capabilities() const override { return caps_; }
@@ -170,8 +185,8 @@ class TowerEncoder : public Encoder {
 }  // namespace
 
 std::unique_ptr<Encoder> make_tower_encoder(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_pixels,
-                                            uint32_t min_pixels) {
-  return std::make_unique<TowerEncoder>(ctx, snapshot_dir, max_pixels, min_pixels);
+                                            uint32_t min_pixels, bool host_weights) {
+  return std::make_unique<TowerEncoder>(ctx, snapshot_dir, max_pixels, min_pixels, host_weights);
 }
 
 }  // namespace vision

@@ -22,6 +22,7 @@ struct DaemonOptions {
   bool fake = false;    // report no device at all: the host-test mode, which never opens Level Zero
   std::string model;    // the release whose tower to load (--model); empty: the stand-in
   uint32_t max_pixels = 0, min_pixels = 0;  // the tower's image bounds, 0: the checkpoint's own
+  bool host_weights = false;  // --vision-placement host: the tower's weights in host memory
   // The read end of a pipe whose write end only the server that owns this daemon holds: its hang-up is that
   // server's end, however it came, and ends the daemon. -1: nobody owns it.
   int lifeline = -1;

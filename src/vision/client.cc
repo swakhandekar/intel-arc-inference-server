@@ -81,6 +81,7 @@ Handshake greet_connection(Connection& conn, uint32_t& seq) {
     hello.encoder.temporal_patch = encoder.contains("temporal_patch") ? want_as<uint32_t>(encoder, "temporal_patch") : 0;
     hello.encoder.model_id = encoder.contains("model_id") ? want_as<std::string>(encoder, "model_id") : "";
     hello.encoder.processor_id = encoder.contains("processor_id") ? want_as<std::string>(encoder, "processor_id") : "";
+    hello.encoder.placement = encoder.contains("placement") ? want_as<std::string>(encoder, "placement") : "gpu";
     hello.digest_lookup = j.contains("digest_lookup") ? want_as<bool>(j, "digest_lookup") : false;
     if (hello.protocol != kProtocol)
       throw std::runtime_error("vision: sidecar speaks protocol " + std::to_string(hello.protocol) +

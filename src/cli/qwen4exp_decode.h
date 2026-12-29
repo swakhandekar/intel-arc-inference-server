@@ -119,7 +119,8 @@ struct DecodeArgs {
   bool bench = false;
   MaxLenArg max_len{false, 16384};
   size_t reserve = 0;
-  size_t vision_bytes = 0;      // the vision tower on device 0, weights + scratch (runtime::less_vision)
+  size_t vision_bytes = 0;      // the vision tower's device bytes on device 0 (weights + scratch, or scratch only
+                                // under --vision-placement host) (runtime::less_vision)
   size_t card_bytes = 0;        // the smallest visible card's memory (cli::hardware_gate): the fit checks before a device opens
   uint32_t cards = 1;           // the visible cards (cli::hardware_gate): --parallel auto's choice (run_decode)
   size_t prefix_bytes = 0;     // b70-serve's explicit --prefix-cache-gb: pinned host memory settle keeps for it (auto

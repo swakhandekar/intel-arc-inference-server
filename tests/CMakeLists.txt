@@ -5000,6 +5000,19 @@ if(TARGET b70-serve)
     --parallel replica-tp --max-num-seqs 2 EXPECT "--parallel replica-tp serves each pair's requests on its KV page pool")
   b70_serve_reject(cli_reject_serve_vision_max_pixels_off_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
     --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off: add --vision on")
+  # --vision-placement: host with the tower off, a value that is no placement, and host on a model whose tower
+  # stays on the card (Inkling 2 Mini, Muse Glimmer 1.5)
+  b70_serve_reject(cli_reject_serve_vision_placement_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision-placement host
+    EXPECT "--vision-placement places the vision tower's weights, and the tower is off: add --vision on")
+  b70_serve_reject(cli_reject_serve_vision_placement_value ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --vision-placement ram EXPECT "--vision-placement")
+  b70_serve_reject(cli_reject_serve_vision_placement_host_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --vision on --vision-placement host
+    EXPECT "--vision-placement host: Inkling 2 Mini's vision tower lives on the card")
+  b70_serve_reject(cli_reject_serve_vision_placement_host_muse ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15
+    --vision on --vision-placement host
+    EXPECT "--vision-placement host: Muse Glimmer 1.5's vision tower lives on the card")
   set_tests_properties(
     cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero cli_reject_serve_vision_min_pixels_above_max
     cli_reject_serve_vision_min_pixels_above_given_max cli_reject_serve_vision_min_pixels_inkling
@@ -7156,6 +7169,9 @@ add_dependencies(qwen4_vision_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kerne
   kernel_pf_gemm_small_A4_B2_S4)
 add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test "${B70_QWEN4_MOE_SNAPSHOT}" ${B70_ORACLE}/qwen4-vision)
 set_tests_properties(qwen4_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# the same oracle cases with the weights in host memory (--vision-placement host): same bars, same bars' reason
+add_test(NAME qwen4_vision_host_test COMMAND qwen4_vision_test "${B70_QWEN4_MOE_SNAPSHOT}" ${B70_ORACLE}/qwen4-vision --host-weights)
+set_tests_properties(qwen4_vision_host_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # vis_flash_attn against vis_attn on seeded random q, k, v at several frame sizes, and the device time of both; the same
 # for Inkling's head size (vis_flash_attn_hd64 against vis_attn_hd64). No model data: it needs a card (SKIP 77 without).
 add_executable(vis_flash_attn_test runtime/vis_flash_attn_test.cc)
@@ -7321,7 +7337,9 @@ set(B70_HOST_TESTS
   cli_reject_serve_vision_min_pixels_above_given_max
   cli_reject_serve_vision_min_pixels_above_max cli_reject_serve_vision_min_pixels_inkling
   cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero
-  cli_reject_serve_vision_no_tower_inkling)
+  cli_reject_serve_vision_no_tower_inkling
+  cli_reject_serve_vision_placement_off cli_reject_serve_vision_placement_value
+  cli_reject_serve_vision_placement_host_inkling cli_reject_serve_vision_placement_host_muse)
 # The int8 prompt pass's operands from fp32 (runtime/prefill/fp32_operands.h): Qwen3.8's one-card and tp plans in
 # both forms and the CPU reference of the rotation and quantisation; the plan tests again as *_fp32_operands twins
 # (B70_TEST_FP32_OPERANDS=1, tests/fp32_operands_env.h) - every model, mode, KV form and context they cover planned
@@ -7491,7 +7509,9 @@ add_dependencies(host_tests vision_kernel_shapes_test)   # defined after B70_HOS
 # snapshot, the cases or a card.
 add_test(NAME qwen38_vision_test COMMAND qwen4_vision_test "${B70_TEST_SNAPSHOT}" ${B70_ORACLE}/qwen38-vision)
 add_test(NAME flash_next_vision_test COMMAND qwen4_vision_test "${B70_FLASH_NEXT_SNAPSHOT}" ${B70_ORACLE}/flash-next-vision)
-set_tests_properties(qwen38_vision_test flash_next_vision_test PROPERTIES LABELS "vision;checkpoint"
+add_test(NAME qwen38_vision_host_test COMMAND qwen4_vision_test "${B70_TEST_SNAPSHOT}" ${B70_ORACLE}/qwen38-vision --host-weights)
+add_test(NAME flash_next_vision_host_test COMMAND qwen4_vision_test "${B70_FLASH_NEXT_SNAPSHOT}" ${B70_ORACLE}/flash-next-vision --host-weights)
+set_tests_properties(qwen38_vision_test flash_next_vision_test qwen38_vision_host_test flash_next_vision_host_test PROPERTIES LABELS "vision;checkpoint"
   SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # ==== the Qwen vision tower of Qwen3.8-27B and Qwen3.8-Flash-Next ==== (end) ====
 

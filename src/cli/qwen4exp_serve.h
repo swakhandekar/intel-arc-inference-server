@@ -131,6 +131,7 @@ struct ServeArgs {
   std::string vision_dir;                // --vision: the checkpoint whose tower and image processor run (empty: none)
   uint32_t vision_max_pixels = 0;        // --vision-max-pixels
   uint32_t vision_min_pixels = 0;        // --vision-min-pixels (0: the checkpoint's own)
+  bool host_weights = false;             // --vision-placement host: the tower's weights in host memory
   bool loads_head() const { return mtp_k > 0 || spec_lookup; }
 };
 

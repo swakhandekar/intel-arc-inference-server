@@ -239,7 +239,9 @@ pitches):
 | `pos_embed.weight` | `[2304][1152]` | as it is (the kernel resamples it a patch at a time) |
 | RoPE `inv_freq` | not in the checkpoint | 18 floats, `1 / theta^(2j / 36)` |
 
-Every tensor starts on a 256-byte offset of one device allocation. The bytes, from `runtime::vision::weight_bytes`
+Every tensor starts on a 256-byte offset of one allocation. Under `--vision-placement gpu` (the default) it is a device
+allocation; under `--vision-placement host` it is a host allocation (`l0::MemKind::Host`, device-visible), which the
+kernels read over PCIe, and only the scratch stays on the device. The bytes, from `runtime::vision::weight_bytes`
 (`tests/runtime/qwen4_vision_plan_test.cc` recomputes them from the shapes): one block is 32,322,304 B (32,292,864 of
 it the four linears), 27 blocks 872,702,208 B; the embedding 3,932,160 + 2,304 + the position table 5,308,416; the
 merger 61,359,616 B; the table of `inv_freq` 256 B: **943,304,960 B** (899.6 MiB), padding and alignment included. The

@@ -128,8 +128,17 @@ Case load_case(const fs::path& dir) {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <snapshot dir | repo id> <oracle dir> [case ...]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <snapshot dir | repo id> <oracle dir> [--host-weights] [case ...]\n", argv[0]);
     return 2;
+  }
+  bool host_weights = false;
+  std::vector<const char*> case_args;
+  for (int i = 3; i < argc; ++i) {
+    if (std::string(argv[i]) == "--host-weights") {
+      host_weights = true;
+    } else {
+      case_args.push_back(argv[i]);
+    }
   }
   std::string snap;
   try {
@@ -145,13 +154,13 @@ int main(int argc, char** argv) {
   }
   const fs::path root = argv[2];
   std::vector<Case> cases;
-  if (argc > 3) {
-    for (int i = 3; i < argc; ++i) {
-      if (!fs::exists(root / argv[i] / "case.json")) {
-        std::printf("SKIP: no oracle case %s (tools/oracle/qwen4_vision_ref.py writes it)\n", (root / argv[i]).c_str());
+  if (!case_args.empty()) {
+    for (const char* name : case_args) {
+      if (!fs::exists(root / name / "case.json")) {
+        std::printf("SKIP: no oracle case %s (tools/oracle/qwen4_vision_ref.py writes it)\n", (root / name).c_str());
         return 77;
       }
-      cases.push_back(load_case(root / argv[i]));
+      cases.push_back(load_case(root / name));
     }
   } else if (fs::is_directory(root)) {
     std::vector<fs::path> dirs;
@@ -188,8 +197,14 @@ int main(int argc, char** argv) {
   l0::Context ctx(0);
   std::printf("vision tower: merger out %u, weights %zu B, scratch %zu B for %u patches\n", d.out_hidden,
               rv::weight_bytes(d), rv::scratch_bytes(d, max_patches), max_patches);
-  rv::VisionTower tower(ctx, snap, d, max_patches);
-  CHECK_EQ(tower.device_bytes(), rv::weight_bytes(d) + rv::scratch_bytes(d, max_patches));
+  rv::VisionTower tower(ctx, snap, d, max_patches, host_weights);
+  if (host_weights) {
+    CHECK(tower.host_resident());
+    CHECK_EQ(tower.device_bytes(), rv::scratch_bytes(d, max_patches));
+    CHECK_EQ(tower.host_weights_bytes(), rv::weight_bytes(d));
+  } else {
+    CHECK_EQ(tower.device_bytes(), rv::weight_bytes(d) + rv::scratch_bytes(d, max_patches));
+  }
 
   std::vector<uint16_t> sink(size_t(max_patches) / 4 * d.out_hidden);
   const std::vector<uint16_t> none(size_t(4) * d.patch_dim());

@@ -216,9 +216,10 @@ size_t weight_bytes(const VisionDesc& d) { return weight_layout(d).total; }
 size_t scratch_bytes(const VisionDesc& d, uint32_t max_patches) { return scratch_layout(d, max_patches).total; }
 
 struct VisionTower::Device {
-  Device(l0::Context& ctx_, const VisionDesc& d_, uint32_t max_patches)
+  Device(l0::Context& ctx_, const VisionDesc& d_, uint32_t max_patches, bool host_weights)
       : ctx(ctx_), d(d_), s(d_), wl(weight_layout(d_)), sl(scratch_layout(d_, max_patches)), cx(ctx_), kc(ctx_),
-        w(ctx_, l0::MemKind::Device, wl.total), sc(ctx_, l0::MemKind::Device, sl.total), io(l0::CmdList::immediate(ctx_)) {}
+        w(ctx_, host_weights ? l0::MemKind::Host : l0::MemKind::Device, wl.total),
+        sc(ctx_, l0::MemKind::Device, sl.total), io(l0::CmdList::immediate(ctx_)) {}
 
   l0::Context& ctx;
   VisionDesc d;
@@ -387,12 +388,13 @@ struct VisionTower::Device {
   }
 };
 
-VisionTower::VisionTower(l0::Context& ctx, const std::string& snapshot_dir, const VisionDesc& d, uint32_t max_patches)
-    : max_patches_(max_patches) {
+VisionTower::VisionTower(l0::Context& ctx, const std::string& snapshot_dir, const VisionDesc& d, uint32_t max_patches,
+                         bool host_weights)
+    : max_patches_(max_patches), host_weights_(host_weights) {
   if (!(d == VisionDesc{.out_hidden = d.out_hidden}))
     throw std::runtime_error("vision tower: the description differs from the one the vision kernels are built for (use vision_desc())");
   if (max_patches == 0) throw std::runtime_error("vision tower: max_patches is 0");
-  dev_ = std::make_unique<Device>(ctx, d, max_patches);
+  dev_ = std::make_unique<Device>(ctx, d, max_patches, host_weights);
   dev_->load(snapshot_dir);
 }
 
@@ -420,6 +422,8 @@ void VisionTower::read_hidden(uint16_t* out, uint32_t rows) {
   dev_->io.copy(out, dev_->sp(dev_->sl.x), size_t(rows) * dev_->s.H * 2);
 }
 
-size_t VisionTower::device_bytes() const { return dev_->w.size() + dev_->sc.size(); }
+size_t VisionTower::device_bytes() const { return host_weights_ ? dev_->sc.size() : dev_->w.size() + dev_->sc.size(); }
+
+size_t VisionTower::host_weights_bytes() const { return host_weights_ ? dev_->w.size() : 0; }
 
 }  // namespace runtime::vision

@@ -36,6 +36,8 @@ void usage() {
              "                 checkpoint's own)\n"
              "  --min-pixels N the smallest image scaled up to - b70-serve's --vision-min-pixels\n"
              "                 (default: the checkpoint's own)\n"
+             "  --vision-placement gpu|host  the tower's weights on the card (default) or in host\n"
+             "                 memory, still read by the card's kernels (b70-serve's --vision-placement)\n"
              "  --lifeline FD  the read end of a pipe the daemon ends with: b70-serve passes one to the daemon it\n"
              "                 starts, whose write end closes when the server ends, however it ends\n"
              "  --fake         no Level Zero at all: handshake and encodes answered by the stand-in\n");
@@ -73,6 +75,15 @@ int main(int argc, char** argv) {
         if (parsed.ec != std::errc() || parsed.ptr != v.data() + v.size())
           throw std::runtime_error("--min-pixels: not a number: " + v);
         o.min_pixels = n;
+      } else if (arg == "--vision-placement") {
+        const std::string v = need_value("--vision-placement");
+        if (v == "gpu") {
+          o.host_weights = false;
+        } else if (v == "host") {
+          o.host_weights = true;
+        } else {
+          throw std::runtime_error("--vision-placement: not gpu or host: " + v);
+        }
       } else if (arg == "--device") {
         const std::string v = need_value("--device");
         uint32_t n = 0;
@@ -109,8 +120,9 @@ int main(int argc, char** argv) {
                                  "1.5's vision tower loads in b70-serve itself (--vision on, no --vision-sidecar)");
       const std::string model = o.model;
       const uint32_t max_pixels = o.max_pixels, min_pixels = o.min_pixels;
-      o.make_encoder = [model, max_pixels, min_pixels](l0::Context& ctx) {
-        return vision::make_tower_encoder(ctx, model, max_pixels, min_pixels);
+      const bool host_weights = o.host_weights;
+      o.make_encoder = [model, max_pixels, min_pixels, host_weights](l0::Context& ctx) {
+        return vision::make_tower_encoder(ctx, model, max_pixels, min_pixels, host_weights);
       };
     }
     vision::VisionDaemon d(std::move(o));

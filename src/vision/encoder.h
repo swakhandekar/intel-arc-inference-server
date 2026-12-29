@@ -33,6 +33,7 @@ struct Capabilities {
   uint32_t temporal_patch = 0;
   std::string model_id;
   std::string processor_id;
+  std::string placement = "gpu";  // "host": the weights live in host memory (the fake encoder: "gpu")
   bool operator==(const Capabilities&) const = default;
 };
 

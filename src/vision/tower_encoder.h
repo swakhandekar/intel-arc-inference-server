@@ -17,8 +17,9 @@ namespace vision {
 // `snapshot_dir`: the release whose model.visual.* tower and preprocessor_config.json to run, loaded
 // onto `ctx`'s card before the socket opens. max/min_pixels bound every request the way the serve-side
 // flags do (0: the checkpoint's own); the tower's scratch is sized for max_pixels, and a request may
-// narrow the bounds but not widen them past what that scratch holds.
+// narrow the bounds but not widen them past what that scratch holds. With `host_weights` the tower's
+// weights live in host memory instead of on the card (its scratch stays on the card).
 std::unique_ptr<Encoder> make_tower_encoder(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_pixels,
-                                            uint32_t min_pixels);
+                                            uint32_t min_pixels, bool host_weights = false);
 
 }  // namespace vision
