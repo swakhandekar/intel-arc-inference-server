@@ -250,6 +250,46 @@ int main(int argc, char** argv) {
   const Encoded r3 = encode(*client, "a second image, of more rows");
   CHECK(!r3.kept && r3.digest != r1.digest && r3.rows == tower_rows("a second image, of more rows"));
 
+  // A hello's placement: `host` greets and carries host_weights; a value that is no placement is a protocol fault.
+  {
+    const std::string path = sock + "-host-placement";
+    FakePeer peer(path);
+    std::thread answering([&] {
+      remote::Connection conn(peer.accept_one());
+      remote::Frame req;
+      CHECK(conn.recv(req));
+      auto hello = good_hello();
+      hello["files"][0]["placement"] = "host";
+      conn.send_json(remote::kHelloRes, req.seq, hello);
+    });
+    remote::Client client(path);
+    CHECK_EQ(client.handshake().files.size(), size_t(1));
+    CHECK(client.handshake().files[0].host_weights);
+    answering.join();
+  }
+  {
+    const std::string path = sock + "-ram-placement";
+    FakePeer peer(path);
+    std::thread answering([&] {
+      remote::Connection conn(peer.accept_one());
+      remote::Frame req;
+      CHECK(conn.recv(req));
+      auto hello = good_hello();
+      hello["files"][0]["placement"] = "ram";
+      conn.send_json(remote::kHelloRes, req.seq, hello);
+    });
+    bool protocol_error = false;
+    try {
+      remote::Client client(path);
+      (void)client;
+    } catch (const remote::ProtocolError& e) {
+      protocol_error = std::string(e.what()).find("the sidecar hello's placement is not gpu or host: ram") !=
+                        std::string::npos;
+    }
+    answering.join();
+    CHECK(protocol_error);
+  }
+
   // A file refused and a host without memory for one are two answers (the request's 400 and 503), and
   // the connection stays after both. (What else a tower throws ends the daemon: process_test.)
   {

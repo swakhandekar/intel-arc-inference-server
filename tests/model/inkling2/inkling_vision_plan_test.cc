@@ -158,6 +158,8 @@ int main() {
     add(chunk * out * 2);                                 // the features' staging
     add(chunk * pdk * 2);                                 // the patches' staging (K padded to 1,216)
     CHECK_EQ(scratch_bytes(d, n), s);
+    CHECK_EQ(tower_of::tower_memory(d, n, true).weights, size_t(0));
+    CHECK_EQ(tower_of::tower_memory(d, n, true).scratch, s);
     std::printf("scratch_bytes(%u) %zu (%.1f MiB)\n", n, scratch_bytes(d, n), double(s) / (1 << 20));
   }
   // past the first GEMM chunk each 256 rows add exactly their residual, norm output and q, k, v (10,240 B a row)

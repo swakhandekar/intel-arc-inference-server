@@ -99,6 +99,9 @@ void refusals() {
   has(refused(family, {.vision = "on", .min_pixels = 20}), "scales no small image up");
   has(refused(family, {.min_pixels = 20}), "--vision-min-pixels is the smallest image, and images are off");
   has(refused(family, {.max_pixels = 20}), "--vision-max-pixels is the largest image, and images are off");
+  has(refused(Without(family), {.host_weights = true}), "--vision-placement host: no tower takes it");
+  const mqb::media_tower::Start host(family, kServed, {.vision = "on", .host_weights = true});
+  CHECK(host.units().size() == 1 && host.units()[0]->info().host_weights);
 
   CHECK(mqb::media_tower::Start(family, kServed, {}).units().empty());                  // a start without --vision
   CHECK(mqb::media_tower::Start(family, kServed, {}).open({}) == nullptr);

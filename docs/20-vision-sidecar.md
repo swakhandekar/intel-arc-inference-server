@@ -117,7 +117,6 @@ little-endian) and a payload. Control payloads are JSON; body payloads are raw b
 | `kBodyReq` | client -> | the file as the request sent it (JPEG, PNG, WAV ...), or decoded sound as fp32 samples |
 | `kEncodeRes` | <- daemon | `{digest, grid: [t, h, w], width, prepare_s, tower_s}`, or `{error, no_memory?}` naming why this file was refused |
 | `kBodyRes` | <- daemon | the rows, bf16 `[t * h * w][width]`, little-endian |
-
 | `kPing` / `kPong` | both ways | empty; liveness, answered with the request's sequence |
 | `kBye` | client -> | hang up; the daemon keeps listening |
 
@@ -125,7 +124,7 @@ The server reads a file's header itself, so it knows the file's rows before anyt
 it got: a file crosses the socket once while they are kept. What it does not have it asks for by key. A miss is complete
 at `kLookupRes`; the client then sends the file with a fresh sequence.
 
-The handshake's `protocol` is 2 and each end refuses the other's number if it differs - the daemon
+The handshake's `protocol` is 3 and each end refuses the other's number if it differs - the daemon
 answers such a greeting with `{error}` alone and serves nothing on that connection - so a version
 mismatch fails at the greeting, before a file travels. `files` says what the daemon encodes: a kind of file (`image`,
 `audio`), its tower's name and row width, the bounds and the most rows of a file, and `identity`, which names the tower's

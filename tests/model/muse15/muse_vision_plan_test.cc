@@ -190,6 +190,8 @@ int main() {
     add(size_t(n) * 4);                                      // rev_idx
     add(size_t(n) * 2 * 4);                                  // pos_wh
     CHECK_EQ(scratch_bytes(d, n), s);
+    CHECK_EQ(tower_of::tower_memory(d, n, true).weights, size_t(0));
+    CHECK_EQ(tower_of::tower_memory(d, n, true).scratch, s);
     std::printf("scratch_bytes(%u) %zu (%.1f MiB)\n", n, scratch_bytes(d, n), double(s) / (1 << 20));
   }
 

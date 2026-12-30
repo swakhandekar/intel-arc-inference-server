@@ -17,6 +17,7 @@
 #include "mqb/loader/makings/taps.h"
 #include "mqb/media_tower/audio/units.h"
 #include "mqb/media_tower/config.h"
+#include "mqb/media_tower/weights.h"
 
 namespace model::d1 {
 namespace {
@@ -24,7 +25,7 @@ namespace {
 namespace loader = mqb::loader;
 using mqb::media_tower::Config;
 using mqb::media_tower::kAsStored, mqb::media_tower::kTurned, mqb::media_tower::kWidened, mqb::media_tower::pad_n,
-    mqb::media_tower::turned, mqb::media_tower::vector_of;
+    mqb::media_tower::placed, mqb::media_tower::turned, mqb::media_tower::vector_of;
 using snd::Desc, snd::Layer, snd::Weights;
 template <class G>
 using Line = loader::Line<G, Desc>;
@@ -122,13 +123,6 @@ constexpr model::Check kModelFilled = loader::filled(kModel, "src/model/d1/audio
 static_assert(kModelFilled.ok, kModelFilled.error);
 constexpr model::Check kLayerFilled = loader::filled(kLayer, "src/model/d1/audio.cc");
 static_assert(kLayerFilled.ok, kLayerFilled.error);
-
-// Every line at `place`: an encoder placed in host memory sets it on the whole table, not line by line.
-template <class Arr>
-Arr placed(Arr lines, loader::Place place) {
-  for (auto& l : lines) l.place = place;
-  return lines;
-}
 
 loader::Table table_of(Weights& w, const Desc& desc, std::shared_ptr<const loader::Checkpoint> checkpoint,
                       loader::Place place = loader::Place::Card) {

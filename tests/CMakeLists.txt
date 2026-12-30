@@ -4431,7 +4431,6 @@ target_link_libraries(muse_image_test PRIVATE b70_muse15_media b70_mqb_media_ima
 add_test(NAME muse_image_test COMMAND muse_image_test ${CMAKE_SOURCE_DIR}/tests/model/muse15/muse_fixtures
          ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures)
 set_tests_properties(muse_image_test PROPERTIES SKIP_RETURN_CODE 77)   # SKIP without libwebp7
-
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
 # $B70_DATA/oracle-out/qwen4-vision (tools/oracle/qwen4_vision_ref.py writes them) and the export's snapshot. SKIP 77
@@ -4844,7 +4843,6 @@ foreach(t IN LISTS B70_HOST_TESTS)
   list(APPEND labels host)
   set_tests_properties(${t} PROPERTIES LABELS "${labels}")
 endforeach()
-
 
 # Only when CI is set at configure time (GitHub Actions sets it; the workflow passes it into the container): a test that
 # opens a device on a runner with no Level Zero GPU is reported skipped, not failed or aborted. ctest reads the error the

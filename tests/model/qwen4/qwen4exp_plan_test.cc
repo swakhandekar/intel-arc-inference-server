@@ -626,49 +626,52 @@ void starts(const std::string& dir) {
   const Case cases[] = {{"Flash-Next", ours, 2}, {"Flash-Next, int3 experts", int3(ours), 2}, {"Qwen4-35B-A3B", moe_35b(), 1},
                         {"Qwen4-35B-A3B, int8 experts", moe_35b(8), 2}, {"Qwen4's dense widths", dense_27b(), 2}};
   const model::qwen_vision::TowerDesc td{.tower = *model::kFlashNext.media.image, .out = ours.hidden};
-  const uint32_t kPatches = 4194304 / (td.tower.patch * td.tower.patch);
-  const mqb::media_tower::Tower::Memory tower = model::qwen_vision::tower_memory(td, kPatches);
-  // --vision-placement host: only the scratch comes off the card; the weights are host memory
-  const mqb::media_tower::Tower::Memory host_tower = model::qwen_vision::tower_memory(td, kPatches, true);
-  CHECK_EQ(host_tower.weights, size_t(0));
-  CHECK_EQ(host_tower.scratch, tower.scratch);
-  CHECK_EQ(model::qwen_vision::tower_host_bytes(td), tower.weights);
-  const size_t kTower = tower.weights + tower.scratch, kTowerHost = host_tower.scratch, kDrafter = 1500000000;
-  // a block drafter's part of a card
-  for (const Case& c : cases) {
-    size_t planned = 0, too_large = 0;
-    for (const uint32_t cards : {1u, 2u})
-      for (uint32_t n = 1; n <= cards * model::kQwen4.requests_a_card; n *= 2)
-        for (const bool pf_int8 : {false, true})
-          for (const bool kv8 : {false, true})
-            for (const bool drafter : {false, true})
-              for (const size_t tower_bytes : {size_t(0), kTower, kTowerHost}) {
-                const Ask a{cards, n, pf_int8, kv8, drafter};
-                const size_t left = kLeft - (drafter ? kDrafter : 0);
-                const Bytes bytes{left - tower_bytes, left};
-                const auto what = [&](uint32_t len) {
-                  return std::format("{}, {} card(s), {} request(s), {}, kv {}, {}{}, at {}", c.name, cards, n,
-                                     pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", drafter ? "a block drafter" : "MTP",
-                                     tower_bytes == 0 ? "" : tower_bytes == kTower ? ", images" : ", images, host weights",
-                                     len);
-                };
-                const auto fits = [&](uint32_t len) {
-                  const q4::Model m = model_of(c.desc, a, len);
-                  for (uint32_t r = 0; r < cards; ++r)
-                    if (total(q4::least(m, r)) > bytes[r]) return false;
-                  return true;
-                };
-                uint32_t longest = 65536;
-                while (2 * longest <= c.desc.trained_max_len && fits(2 * longest)) longest *= 2;
-                for (const uint32_t len : {65536u, longest}) {
-                  const bool ran = start(what(len), dir, model_of(c.desc, a, len), bytes);
-                  if (!ran && cards >= c.from && n == 1) std::fprintf(stderr, "does not fit: %s\n", what(len).c_str());
-                  CHECK(ran || cards < c.from || n > 1);
-                  ++(ran ? planned : too_large);
+  const size_t kDrafter = 1500000000;   // a block drafter's part of a card
+  for (const uint32_t px : {4194304u, 16777216u}) {   // the default and the largest --vision-max-pixels
+    const uint32_t kPatches = px / (td.tower.patch * td.tower.patch);
+    const mqb::media_tower::Tower::Memory tower = model::qwen_vision::tower_memory(td, kPatches);
+    // --vision-placement host: only the scratch comes off the card; the weights are host memory
+    const mqb::media_tower::Tower::Memory host_tower = model::qwen_vision::tower_memory(td, kPatches, true);
+    CHECK_EQ(host_tower.weights, size_t(0));
+    CHECK_EQ(host_tower.scratch, tower.scratch);
+    CHECK_EQ(model::qwen_vision::tower_host_bytes(td), tower.weights);
+    const size_t kTower = tower.weights + tower.scratch, kTowerHost = host_tower.scratch;
+    for (const Case& c : cases) {
+      size_t planned = 0, too_large = 0;
+      for (const uint32_t cards : {1u, 2u})
+        for (uint32_t n = 1; n <= cards * model::kQwen4.requests_a_card; n *= 2)
+          for (const bool pf_int8 : {false, true})
+            for (const bool kv8 : {false, true})
+              for (const bool drafter : {false, true})
+                for (const size_t tower_bytes : {size_t(0), kTower, kTowerHost}) {
+                  const Ask a{cards, n, pf_int8, kv8, drafter};
+                  const size_t left = kLeft - (drafter ? kDrafter : 0);
+                  const Bytes bytes{left - tower_bytes, left};
+                  const auto what = [&](uint32_t len) {
+                    return std::format("{}, {} card(s), {} request(s), {}, kv {}, {}{}, at {}", c.name, cards, n,
+                                       pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
+                                       drafter ? "a block drafter" : "MTP",
+                                       tower_bytes == 0 ? "" : tower_bytes == kTower ? ", images" : ", images, host weights",
+                                       len);
+                  };
+                  const auto fits = [&](uint32_t len) {
+                    const q4::Model m = model_of(c.desc, a, len);
+                    for (uint32_t r = 0; r < cards; ++r)
+                      if (total(q4::least(m, r)) > bytes[r]) return false;
+                    return true;
+                  };
+                  uint32_t longest = 65536;
+                  while (2 * longest <= c.desc.trained_max_len && fits(2 * longest)) longest *= 2;
+                  for (const uint32_t len : {65536u, longest}) {
+                    const bool ran = start(what(len), dir, model_of(c.desc, a, len), bytes);
+                    if (!ran && cards >= c.from && n == 1) std::fprintf(stderr, "does not fit: %s\n", what(len).c_str());
+                    CHECK(ran || cards < c.from || n > 1);
+                    ++(ran ? planned : too_large);
+                  }
                 }
-              }
-    CHECK(planned > 0);
-    std::printf("%s: %zu starts planned, %zu too large for their cards\n", c.name, planned, too_large);
+      CHECK(planned > 0);
+      std::printf("%s at %u pixels: %zu starts planned, %zu too large for their cards\n", c.name, px, planned, too_large);
+    }
   }
 }
 }  // namespace

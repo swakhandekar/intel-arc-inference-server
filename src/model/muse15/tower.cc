@@ -25,7 +25,7 @@ using img::Product;
 using loader::Encoding, loader::Form, loader::Slot, loader::Way;
 using Sizes = loader::Dims;
 using mqb::media_tower::Config;
-using mqb::media_tower::kAsStored, mqb::media_tower::kTurned, mqb::media_tower::turned, mqb::media_tower::vector_of;
+using mqb::media_tower::kAsStored, mqb::media_tower::kTurned, mqb::media_tower::placed, mqb::media_tower::turned, mqb::media_tower::vector_of;
 
 constexpr const char *kConfig = "vision_config", *kTower = "model.vision_tower.", *kAdapter = "model.vision_adapter.",
                      *kProjection = "model.vision_projection.";
@@ -112,13 +112,6 @@ constexpr model::Check kModelFilled = loader::filled(kModel, "src/model/muse15/t
 static_assert(kModelFilled.ok, kModelFilled.error);
 constexpr model::Check kLayerFilled = loader::filled(kLayer, "src/model/muse15/tower.cc");
 static_assert(kLayerFilled.ok, kLayerFilled.error);
-
-// Every line at `place`: a tower placed in host memory sets it on the whole table, not line by line.
-template <class Arr>
-Arr placed(Arr lines, loader::Place place) {
-  for (auto& l : lines) l.place = place;
-  return lines;
-}
 
 loader::Table table_of(Weights& w, const img::Desc& d, std::shared_ptr<const loader::Checkpoint> checkpoint,
                       loader::Place place = loader::Place::Card) {

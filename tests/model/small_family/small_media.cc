@@ -103,7 +103,8 @@ std::vector<uint32_t> tower_ids(std::string_view text) {
   return ids;
 }
 
-SmallUnits::SmallUnits(FileOptions options, const mqb::media_tower::Bounds& bounds) : options_(std::move(options)) {
+SmallUnits::SmallUnits(FileOptions options, const mqb::media_tower::Bounds& bounds, bool host_weights)
+    : options_(std::move(options)) {
   const uint64_t most = bounds.most != 0 ? std::min(bounds.most, options_.most) : options_.most;
   info_ = {.name = options_.kind == mqb::media_tower::Kind::Image ? "small image tower" : "small audio encoder",
            .kind = options_.kind,
@@ -114,7 +115,8 @@ SmallUnits::SmallUnits(FileOptions options, const mqb::media_tower::Bounds& boun
            .run_files = options_.run_files,
            .usual_rows = options_.usual_rows,
            .request_most = 4 * most,
-           .identity = options_.identity};
+           .identity = options_.identity,
+           .host_weights = host_weights};
   ze_null::kernel("small_tower", tower_rows);
 }
 

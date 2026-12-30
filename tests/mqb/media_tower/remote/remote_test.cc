@@ -140,6 +140,36 @@ int main(int argc, char** argv) {
   CHECK(::kill(other, SIGTERM) == 0 && ::waitpid(other, nullptr, 0) == other);
   ::unlink(sock.c_str());
 
+  // a daemon whose --vision-placement disagrees with the server's plan, both ways: named by its socket,
+  // the server refuses at the greeting, as with the bounds above
+  const auto placement_mismatch = [&](bool server_host, std::vector<std::string> daemon_args) {
+    const std::string path = sock + (server_host ? "-host" : "-gpu");
+    std::vector<std::string> argv{binary, "--socket", path, "--model", dir};
+    argv.insert(argv.end(), daemon_args.begin(), daemon_args.end());
+    const pid_t pid = mqb::media_tower::remote::spawn_daemon(argv);
+    std::string refusal;
+    for (int i = 0; i < 250; ++i) {
+      mqb::media_tower::Start s(*family, served, {.vision = "on", .sidecar = path, .host_weights = server_host});
+      std::array<size_t, 1> free{g};
+      s.place(free);
+      try {
+        s.connect(std::span(devices).first(1));
+      } catch (const std::runtime_error& e) {
+        refusal = e.what();
+      }
+      if (refusal.find("not answering") == std::string::npos) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::printf("%s\n", refusal.c_str());
+    CHECK(::kill(pid, SIGTERM) == 0 && ::waitpid(pid, nullptr, 0) == pid);
+    ::unlink(path.c_str());
+    return refusal;
+  };
+  CHECK(placement_mismatch(true, {}).find(
+            "holds the image with --vision-placement gpu, and this server's plan takes host") != std::string::npos);
+  CHECK(placement_mismatch(false, {"--vision-placement", "host"}).find(
+            "holds the image with --vision-placement host, and this server's plan takes gpu") != std::string::npos);
+
   std::printf("media_remote_test ok\n");
   return 0;
 }

@@ -32,6 +32,13 @@ constexpr loader::Dims turned(uint32_t K, std::array<uint32_t, 6> n) {
   return {.K = K, .N = n, .pad_to = pad_n(outputs), .pad_k = pad_k(K)};
 }
 
+// Every line at `place`: a tower placed in host memory sets it on the whole table, not line by line.
+template <class Arr>
+Arr placed(Arr lines, loader::Place place) {
+  for (auto& l : lines) l.place = place;
+  return lines;
+}
+
 // The offsets of an allocation's parts, 256 bytes aligned (linear_prompt_bf16 wants 64).
 struct Cut {
   size_t off = 0;

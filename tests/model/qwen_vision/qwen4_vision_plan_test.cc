@@ -120,6 +120,8 @@ int main() {
       add(chunk * o * 2);                                       // the features' staging
       add(chunk * pd * 2);                                      // the patches' staging
       CHECK_EQ(scratch_bytes(dn, n), s);
+      CHECK_EQ(tower_of::tower_memory(dn, n, true).weights, size_t(0));
+      CHECK_EQ(tower_of::tower_memory(dn, n, true).scratch, s);
       std::printf("scratch_bytes(%u) out %zu %zu (%.1f MiB)\n", n, o, scratch_bytes(dn, n), double(s) / (1 << 20));
     }
   }

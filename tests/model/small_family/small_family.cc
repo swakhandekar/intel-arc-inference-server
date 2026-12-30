@@ -1193,7 +1193,7 @@ std::vector<std::unique_ptr<FamilyCard>> SmallFamily::cards(std::span<l0::Contex
 
 std::unique_ptr<mqb::media_tower::Units> SmallFamily::media(const mqb::media_tower::Ask& ask) const {
   if (ask.kind != options_.files.kind) return nullptr;
-  return std::make_unique<SmallUnits>(options_.files, ask.bounds);
+  return std::make_unique<SmallUnits>(options_.files, ask.bounds, ask.host_weights);
 }
 
 std::vector<uint32_t> SmallText::best(std::span<const uint32_t> history, uint32_t n) const {

@@ -18,7 +18,7 @@ namespace {
 namespace loader = mqb::loader;
 using kernels::media::Epi;
 using mqb::media_tower::Config;
-using mqb::media_tower::kAsStored, mqb::media_tower::kTurned, mqb::media_tower::turned, mqb::media_tower::vector_of;
+using mqb::media_tower::kAsStored, mqb::media_tower::kTurned, mqb::media_tower::placed, mqb::media_tower::turned, mqb::media_tower::vector_of;
 
 constexpr const char* kConfig = "vision_config";
 constexpr const char* kTensors = "model.visual.";
@@ -56,13 +56,6 @@ constexpr model::Check kModelFilled = loader::filled(kModel, "src/model/qwen_vis
 static_assert(kModelFilled.ok, kModelFilled.error);
 constexpr model::Check kLayerFilled = loader::filled(kLayer, "src/model/qwen_vision/tower.cc");
 static_assert(kLayerFilled.ok, kLayerFilled.error);
-
-// Every line at `place`: a tower placed in host memory sets it on the whole table, not line by line.
-template <class Arr>
-Arr placed(Arr lines, loader::Place place) {
-  for (auto& l : lines) l.place = place;
-  return lines;
-}
 
 loader::Table table_of(Weights& w, const TowerDesc& d, std::shared_ptr<const loader::Checkpoint> checkpoint,
                       loader::Place place = loader::Place::Card) {

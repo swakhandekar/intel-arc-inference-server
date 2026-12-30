@@ -21,7 +21,8 @@ constexpr uint32_t kFilePad = kVocab - 2;   // the id a chat format would write 
 
 class SmallUnits final : public mqb::media_tower::Units {
  public:
-  explicit SmallUnits(FileOptions options = {}, const mqb::media_tower::Bounds& bounds = {});
+  explicit SmallUnits(FileOptions options = {}, const mqb::media_tower::Bounds& bounds = {},
+                      bool host_weights = false);
   const mqb::media_tower::Info& info() const override { return info_; }
   mqb::media_tower::Probed probe(const mqb::media_tower::File& file) const override;
   mqb::media_tower::Input prepare(const mqb::media_tower::File& file) const override;

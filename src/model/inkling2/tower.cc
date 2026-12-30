@@ -18,7 +18,7 @@ namespace {
 namespace loader = mqb::loader;
 using kernels::media::Epi;
 using mqb::media_tower::Config;
-using mqb::media_tower::kTurned, mqb::media_tower::turned;
+using mqb::media_tower::kTurned, mqb::media_tower::placed, mqb::media_tower::turned;
 
 constexpr const char *kConfig = "vision_config", *kTensors = "model.visual.";
 constexpr const char* kType = "inkling2_vision";
@@ -74,13 +74,6 @@ constexpr model::Check kDenseFilled = loader::filled(kDense, "src/model/inkling2
 static_assert(kDenseFilled.ok, kDenseFilled.error);
 constexpr model::Check kScalesFilled = loader::filled(kScales, "src/model/inkling2/tower.cc");
 static_assert(kScalesFilled.ok, kScalesFilled.error);
-
-// Every line at `place`: a tower placed in host memory sets it on the whole table, not line by line.
-template <class Arr>
-Arr placed(Arr lines, loader::Place place) {
-  for (auto& l : lines) l.place = place;
-  return lines;
-}
 
 loader::Table table_of(Weights& w, const TowerDesc& d, std::shared_ptr<const loader::Checkpoint> checkpoint,
                       loader::Place place = loader::Place::Card) {
