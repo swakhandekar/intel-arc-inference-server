@@ -130,7 +130,10 @@ add_custom_target(prune_stale_kernels ALL
   VERBATIM)
 # What the Docker image and the tarball hold: the three programs and every device binary, no tests and no probes.
 add_custom_target(release_files)
-add_dependencies(release_files b70-serve b70-decode b70-visiond prune_stale_kernels)
+add_dependencies(release_files b70-decode b70-visiond prune_stale_kernels)
+if(TARGET b70-serve)
+  add_dependencies(release_files b70-serve)
+endif()
 foreach(_name IN LISTS _kernel_names)
   add_dependencies(release_files "kernel_${_name}")
 endforeach()

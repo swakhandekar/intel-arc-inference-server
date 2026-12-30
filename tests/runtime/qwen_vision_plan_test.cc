@@ -1,7 +1,7 @@
 // The vision tower's VRAM in b70-serve's plans of Qwen3.8-27B (runtime::Engine's model), host only, through the CLI's
 // own planners: cli::served_max_len, served_pool and served_chunk_cap (settle's arithmetic: one card, each --parallel
 // replica card), cli::served_tp_pair (cli::TpPair's: tp, each replica-tp pair), cli::tower_bytes_on (which card or pair
-// runs the tower) and cli::VisionSide::planned_bytes (the tower's bytes at the default --vision-max-pixels). Every
+// runs the tower) and cli::VisionSide::planned_device_bytes (the tower's bytes at the default --vision-max-pixels). Every
 // combination b70-serve starts - one card 1..8 requests, replica 2..16 (card 0 the odd one), tp 1..8 (4 beside a
 // drafter), replica-tp 1..16 on two pairs (8 beside a drafter) x --prefill-backend l0 / l0-int8 (on the int8 cache)
 // x --kv-cache bf16 / int8 x no proposer / MTP / DFlash 2 / DSpine (their int4 exports) x --max-len auto / 32768 /
@@ -229,13 +229,26 @@ int main(int argc, char** argv) {
       << R"({"model_type": "qwen3_5", "vision_config": {"depth": 27, "hidden_size": 1152, "num_heads": 16,)"
       << R"( "intermediate_size": 4304, "out_hidden_size": 5120, "patch_size": 16, "spatial_merge_size": 2,)"
       << R"( "temporal_patch_size": 2, "num_position_embeddings": 2304, "hidden_act": "gelu_pytorch_tanh"}})";
-  const size_t tower = cli::VisionSide::planned_bytes(dir.string() + "/", 4194304);
+  const size_t tower = cli::VisionSide::planned_device_bytes(dir.string() + "/", 4194304);
   // non-default --vision-max-pixels: a smaller tower scratch and the processor's own largest image
-  const size_t towers[] = {cli::VisionSide::planned_bytes(dir.string() + "/", 1048576),
-                           cli::VisionSide::planned_bytes(dir.string() + "/", 16777216)};
+  const size_t towers[] = {cli::VisionSide::planned_device_bytes(dir.string() + "/", 1048576),
+                           cli::VisionSide::planned_device_bytes(dir.string() + "/", 16777216)};
   CHECK(towers[0] < tower && towers[1] > tower);
   std::printf("vision tower at 4194304 pixels: Qwen3.8-27B (out_hidden 5120) %zu B = %.3f GB\n", tower, tower / 1e9);
   CHECK(tower > 1000000000ull && tower < 1500000000ull);
+  // --vision-placement host: only the scratch stays on the card, the weights in host memory; the two plans
+  // sum to the gpu plan, at the default and the largest pixel bounds.
+  const runtime::vision::VisionDesc desc = runtime::vision::vision_desc(dir.string() + "/");
+  for (const uint32_t px : {4194304u, 16777216u}) {
+    const size_t device = cli::VisionSide::planned_device_bytes(dir.string() + "/", px, 0, true);
+    const size_t host = cli::VisionSide::planned_host_bytes(dir.string() + "/", px, 0, true);
+    CHECK_EQ(device, runtime::vision::scratch_bytes(desc, px / (16 * 16)));
+    CHECK_EQ(host, runtime::vision::weight_bytes(desc));
+    CHECK_EQ(device + host, cli::VisionSide::planned_device_bytes(dir.string() + "/", px));
+    CHECK_EQ(cli::VisionSide::planned_host_bytes(dir.string() + "/", px), size_t(0));
+    std::printf("vision tower at %u pixels, host placement: %zu B on the card, %zu B in host memory\n", px, device, host);
+  }
+  cli::VisionSide::check_host_room(dir.string() + "/", 4194304, 0, false);   // gpu: no check
   // the drafters' int4 exports (the packed DFlash 2 drafter --spec auto takes), the candidate head beside them
   Drafters dr;
   for (const int i : {0, 1}) {

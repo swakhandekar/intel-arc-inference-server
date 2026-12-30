@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <print>
 #include <stdexcept>
 #include <string>
@@ -17,6 +18,8 @@
 #include <vector>
 
 #include "common/json.h"
+#include "common/enum_reflect.h"
+#include "common/host_memory.h"
 #include "loader/snapshot.h"
 #include "runtime/vision/vision_tower.h"
 #include "server/images.h"
@@ -24,6 +27,13 @@
 #include "vision/image.h"
 
 namespace cli {
+
+// --vision-placement: the tower's weights on the card (gpu) or in host memory, still read by the card's kernels (host).
+enum class VisionPlacement {
+  Gpu [[=common::Name("gpu")]],
+  Host [[=common::Name("host")]],
+};
+inline bool vision_placement_host(VisionPlacement p) { return p == VisionPlacement::Host; }
 
 // A tower's rows replace the image tokens' embedding rows, so they are as wide as the served model's hidden size: a
 // tower of another model (--vision P) would put rows of another width in the prompt. `flag`: "--vision P".
@@ -102,26 +112,48 @@ class VisionSide : public server::VisionIface {
     check_tower_width(flag, runtime::vision::vision_desc(snapshot).out_hidden, uint32_t(hidden->num()));
   }
   static uint32_t max_patches(const vision::ProcessorConfig& c) { return c.max_pixels / (c.patch * c.patch); }
-  // what the tower takes on its card (weights and scratch): the VRAM the planner keeps off device 0
-  // (cli::qwen4exp::DecodeArgs::vision_bytes)
-  // The scratch holds the largest image's patches, so min_pixels only has to be valid (config's refusals), not planned.
-  static size_t planned_bytes(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0) {
+  // what the tower takes on its card: the VRAM the planner keeps off device 0
+  // (cli::qwen4exp::DecodeArgs::vision_bytes, QwenVision::bytes). With `host` the weights live in host memory and
+  // only the scratch is planned on the card. The scratch holds the largest image's patches, so min_pixels only has
+  // to be valid (config's refusals), not planned.
+  static size_t planned_device_bytes(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0,
+                                     bool host = false) {
     const auto cfg = config(snapshot, max_pixels, min_pixels);
     const runtime::vision::VisionDesc d = tower_desc_for_processor(snapshot, cfg);
-    return runtime::vision::weight_bytes(d) + runtime::vision::scratch_bytes(d, max_patches(cfg));
+    const size_t scratch = runtime::vision::scratch_bytes(d, max_patches(cfg));
+    return host ? scratch : runtime::vision::weight_bytes(d) + scratch;
+  }
+  // what the tower takes in host memory under --vision-placement host (the weights, 0 under gpu).
+  static size_t planned_host_bytes(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0,
+                                   bool host = false) {
+    if (!host) return 0;
+    const auto cfg = config(snapshot, max_pixels, min_pixels);
+    return runtime::vision::weight_bytes(tower_desc_for_processor(snapshot, cfg));
+  }
+  // refuse before the model loads when host memory cannot hold the weights --vision-placement host needs; the
+  // constructor re-checks at allocation time, after the engines have taken their host memory.
+  static void check_host_room(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0,
+                              bool host = false) {
+    if (!host) return;
+    common::check_host_room(planned_host_bytes(snapshot, max_pixels, min_pixels, true));
   }
 
   VisionSide(l0::Context& ctx, const std::string& snapshot, uint32_t image_token_id, uint32_t max_pixels,
-             uint32_t min_pixels = 0)
+             uint32_t min_pixels = 0, bool host_weights = false)
       : cfg_(config(snapshot, max_pixels, min_pixels)),
         desc_(tower_desc_for_processor(snapshot, cfg_)),
-        tower_(ctx, snapshot, desc_, max_patches(cfg_)),
-        pad_(image_token_id) {}
+        pad_(image_token_id) {
+    // --vision-placement host: refuse here, before the tower allocates its host weights, not after the
+    // engines have taken their host memory and a check could only fire beside the allocation.
+    if (host_weights) common::check_host_room(runtime::vision::weight_bytes(desc_));
+    tower_ = std::make_unique<runtime::vision::VisionTower>(ctx, snapshot, desc_, max_patches(cfg_), host_weights);
+  }
 
   uint32_t pad_id() const override { return pad_; }
   uint32_t merge() const override { return cfg_.merge; }
   const vision::ProcessorConfig& processor() const { return cfg_; }
-  size_t device_bytes() const { return tower_.device_bytes(); }
+  size_t device_bytes() const { return tower_->device_bytes(); }
+  size_t host_weights_bytes() const { return tower_->host_weights_bytes(); }
 
  protected:
   Header header(const std::string& url) override {
@@ -144,16 +176,16 @@ class VisionSide : public server::VisionIface {
     const Image& im = d.image;
     const uint32_t tokens = im.grid_t * im.grid_h * im.grid_w / (cfg_.merge * cfg_.merge);
     std::vector<uint16_t> features(size_t(tokens) * desc_.out_hidden);
-    tower_.encode(d.patches.data(), im.grid_t, im.grid_h, im.grid_w, features.data());
+    tower_->encode(d.patches.data(), im.grid_t, im.grid_h, im.grid_w, features.data());
     std::print(stderr, "vision: an image of {:d} x {:d} patches, {:d} tokens, encoded in {:.1f} ms\n", im.grid_h,
-               im.grid_w, tokens, tower_.last_ms());
+               im.grid_w, tokens, tower_->last_ms());
     return features;
   }
 
  private:
   vision::ProcessorConfig cfg_;
   runtime::vision::VisionDesc desc_;
-  runtime::vision::VisionTower tower_;
+  std::unique_ptr<runtime::vision::VisionTower> tower_;
   uint32_t pad_;
 };
 

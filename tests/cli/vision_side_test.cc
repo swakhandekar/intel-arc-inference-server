@@ -99,6 +99,41 @@ int main(int argc, char** argv) {
   CHECK(before_edit != VisionSide::cache_identity(other.string(), kMax, 0));
   std::filesystem::remove_all(other);
 
+  // --vision-placement host: the device plan is the scratch only, the host plan the weights, and the two sum to
+  // the gpu plan; the processor config comes from the fixtures, the tower description from a written config.json.
+  {
+    const std::filesystem::path host_dir =
+        std::filesystem::temp_directory_path() / ("vision_side_test_host_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(host_dir);
+    std::filesystem::copy_file(dir + "/preprocessor_config.json", host_dir / "preprocessor_config.json");
+    std::ofstream(host_dir / "config.json")
+        << R"({"model_type": "qwen3_5", "vision_config": {"depth": 27, "hidden_size": 1152, "num_heads": 16,)"
+        << R"( "intermediate_size": 4304, "out_hidden_size": 5120, "patch_size": 16, "spatial_merge_size": 2,)"
+        << R"( "temporal_patch_size": 2, "num_position_embeddings": 2304, "hidden_act": "gelu_pytorch_tanh"}})";
+    const runtime::vision::VisionDesc desc = runtime::vision::vision_desc(host_dir.string() + "/");
+    for (const uint32_t px : {4194304u, 16777216u}) {
+      CHECK_EQ(VisionSide::planned_device_bytes(host_dir.string() + "/", px, 0, true),
+               runtime::vision::scratch_bytes(desc, px / (16 * 16)));
+      CHECK_EQ(VisionSide::planned_host_bytes(host_dir.string() + "/", px, 0, true), runtime::vision::weight_bytes(desc));
+      CHECK_EQ(VisionSide::planned_device_bytes(host_dir.string() + "/", px, 0, true) +
+                   VisionSide::planned_host_bytes(host_dir.string() + "/", px, 0, true),
+               VisionSide::planned_device_bytes(host_dir.string() + "/", px));
+      CHECK_EQ(VisionSide::planned_host_bytes(host_dir.string() + "/", px), size_t(0));
+    }
+    VisionSide::check_host_room(host_dir.string() + "/", kMax, 0, false);   // gpu: no check
+    // the host-room bar: the weights plus kHostKept kept free, not the weights alone
+    const size_t weights = runtime::vision::weight_bytes(desc);
+    const auto room = [&](uint64_t available, bool known) {
+      return common::HostMemory{.available = available, .known = known};
+    };
+    expect_refusal([&] { common::check_host_room(weights, room(weights + common::kHostKept - 1, true)); },
+                   "--vision-placement host");
+    expect_refusal([&] { common::check_host_room(weights, room(weights + 1, true)); }, "--vision-placement host");
+    common::check_host_room(weights, room(weights + common::kHostKept, true));   // exactly the bar passes
+    common::check_host_room(weights, room(0, false));   // unknown memory passes
+    std::filesystem::remove_all(host_dir);
+  }
+
   // the tower's width against the served model's hidden size (Qwen: text_config or the top level; Inkling 2 Mini: its
   // 2,304), refused before the device
   const std::filesystem::path widths =
@@ -149,6 +184,7 @@ int main(int argc, char** argv) {
     if (std::string(field) == "max_tokens") actual.encoder.max_tokens = 2048;
     if (std::string(field) == "model_id") actual.encoder.model_id = "model-b";
     if (std::string(field) == "processor_id") actual.encoder.processor_id = "processor-b";
+    if (std::string(field) == "placement") actual.encoder.placement = "host";
     expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); }, mentions);
   };
   different("name", "instead of 'qwen-vit'");
@@ -159,6 +195,14 @@ int main(int argc, char** argv) {
   different("max_tokens", "caps an image at 2048 tokens");
   different("model_id", "loaded a different model snapshot");
   different("processor_id", "uses a different image processor or pixel bounds");
+  expected.placement = "gpu";
+  different("placement", "holds its tower's weights in host memory; expected gpu (--vision-placement)");
+  expected.placement = "host";
+  actual.encoder = expected;
+  actual.encoder.placement = "gpu";
+  expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); },
+                 "holds its tower's weights in gpu memory; expected host (--vision-placement)");
+  expected.placement = "gpu";
   actual.encoder = expected;
   actual.encoder.model_id.clear();
   expect_refusal([&] { cli::check_sidecar_handshake(actual, expected, "test.sock"); },

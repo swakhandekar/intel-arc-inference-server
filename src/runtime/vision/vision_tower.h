@@ -39,8 +39,11 @@ size_t scratch_bytes(const VisionDesc& d, uint32_t max_patches);
 class VisionTower {
  public:
   // model.visual.* from `snapshot_dir` onto `ctx`'s device (the linears transposed and padded for pf_gemm at load),
-  // scratch for images of up to `max_patches` patches. Throws on a missing or mis-shaped tensor, naming it.
-  VisionTower(l0::Context& ctx, const std::string& snapshot_dir, const VisionDesc& d, uint32_t max_patches);
+  // scratch for images of up to `max_patches` patches. With `host_weights` the weights live in host memory
+  // (l0::MemKind::Host, device-visible) instead of device memory; the scratch stays on the device either way.
+  // Throws on a missing or mis-shaped tensor, naming it.
+  VisionTower(l0::Context& ctx, const std::string& snapshot_dir, const VisionDesc& d, uint32_t max_patches,
+              bool host_weights = false);
   ~VisionTower();
   VisionTower(const VisionTower&) = delete;
   VisionTower& operator=(const VisionTower&) = delete;
@@ -59,13 +62,17 @@ class VisionTower {
   // The last encode's final block output, bf16 [rows][hidden] (before the merger): for the test to tell a tower
   // fault from a merger fault. `rows` <= the last encode's patches.
   void read_hidden(uint16_t* out, uint32_t rows);
-  // weight_bytes + scratch_bytes as allocated
+  // The device allocations as allocated: scratch only when the weights live in host memory, else both.
   size_t device_bytes() const;
+  // The weight allocation's bytes when the weights live in host memory, else 0.
+  size_t host_weights_bytes() const;
+  bool host_resident() const { return host_weights_; }
 
  private:
   struct Device;
   std::unique_ptr<Device> dev_;
   uint32_t max_patches_;
+  bool host_weights_ = false;
   double last_ms_ = 0;
 };
 

@@ -27,12 +27,15 @@
 namespace cli {
 
 // --vision on the Qwen3.8 serve path: the checkpoint whose tower and image processor run (empty: no images),
-// the largest and the smallest image, and the tower's bytes on card 0 (cli::VisionSide::planned_bytes) - kept off
-// card 0 by every plan.
+// the largest and the smallest image, and the tower's device bytes on card 0
+// (cli::VisionSide::planned_device_bytes) - kept off card 0 by every plan. With `host_weights` the tower's
+// weights live in host memory (host_bytes) and `bytes` is the scratch only.
 struct QwenVision {
   std::string dir;
   uint32_t max_pixels = 0, min_pixels = 0;   // 0: the checkpoint's own smallest image
   size_t bytes = 0;
+  size_t host_bytes = 0;
+  bool host_weights = false;
 };
 
 struct TpServe {

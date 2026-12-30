@@ -24,7 +24,7 @@ namespace {
 
 void usage() {
   std::print(stderr,
-             "usage: b70-visiond --socket PATH [--device N] [--model DIR] [--max-pixels N] [--min-pixels N] [--fake]\n"
+             "usage: b70-visiond --socket PATH [--device N] [--model DIR] [--max-pixels N] [--min-pixels N] [--vision-placement gpu|host] [--fake]\n"
              "  --socket PATH  the Unix socket b70-serve connects to (required)\n"
              "  --device N     the Level Zero GPU to hold, in this process's own view of the cards\n"
              "                 (default 0; independent of the text process's device, and of its\n"
@@ -36,6 +36,9 @@ void usage() {
              "                 checkpoint's own)\n"
              "  --min-pixels N the smallest image scaled up to - b70-serve's --vision-min-pixels\n"
              "                 (default: the checkpoint's own)\n"
+             "  --vision-placement gpu|host  the tower's weights on the card (default) or in host\n"
+             "                 memory, still read by the card's kernels (b70-serve's --vision-placement;\n"
+              "                 --fake refuses host)\n"
              "  --lifeline FD  the read end of a pipe the daemon ends with: b70-serve passes one to the daemon it\n"
              "                 starts, whose write end closes when the server ends, however it ends\n"
              "  --fake         no Level Zero at all: handshake and encodes answered by the stand-in\n");
@@ -73,6 +76,15 @@ int main(int argc, char** argv) {
         if (parsed.ec != std::errc() || parsed.ptr != v.data() + v.size())
           throw std::runtime_error("--min-pixels: not a number: " + v);
         o.min_pixels = n;
+      } else if (arg == "--vision-placement") {
+        const std::string v = need_value("--vision-placement");
+        if (v == "gpu") {
+          o.host_weights = false;
+        } else if (v == "host") {
+          o.host_weights = true;
+        } else {
+          throw std::runtime_error("--vision-placement: not gpu or host: " + v);
+        }
       } else if (arg == "--device") {
         const std::string v = need_value("--device");
         uint32_t n = 0;
@@ -94,6 +106,9 @@ int main(int argc, char** argv) {
     if (o.socket_path.empty()) throw std::runtime_error("--socket PATH is required (the socket b70-serve connects to)");
     if (o.fake && !o.model.empty())
       throw std::runtime_error("--fake answers with the stand-in encoder and never reads --model: drop one of the two");
+    if (o.fake && o.host_weights)
+      throw std::runtime_error("--fake cannot use --vision-placement host: the stand-in encoder holds no tower weights; "
+                               "drop one of the two");
 
     if (!o.fake && !o.model.empty()) {
       // The tower loaded here is the Qwen family's. Muse Glimmer 1.5's is another one, which b70-serve loads itself:
@@ -109,8 +124,9 @@ int main(int argc, char** argv) {
                                  "1.5's vision tower loads in b70-serve itself (--vision on, no --vision-sidecar)");
       const std::string model = o.model;
       const uint32_t max_pixels = o.max_pixels, min_pixels = o.min_pixels;
-      o.make_encoder = [model, max_pixels, min_pixels](l0::Context& ctx) {
-        return vision::make_tower_encoder(ctx, model, max_pixels, min_pixels);
+      const bool host_weights = o.host_weights;
+      o.make_encoder = [model, max_pixels, min_pixels, host_weights](l0::Context& ctx) {
+        return vision::make_tower_encoder(ctx, model, max_pixels, min_pixels, host_weights);
       };
     }
     vision::VisionDaemon d(std::move(o));

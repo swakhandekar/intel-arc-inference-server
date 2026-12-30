@@ -31,7 +31,7 @@ namespace cli {
 
 // The capabilities a real tower for `snapshot` must advertise with the effective processor bounds `cfg`.
 inline vision::Capabilities expected_sidecar_capabilities(const std::string& snapshot,
-                                                           const vision::ProcessorConfig& cfg) {
+                                                           const vision::ProcessorConfig& cfg, bool host_weights = false) {
   vision::Capabilities c;
   c.name = "qwen-vit";
   c.hidden = tower_desc_for_processor(snapshot, cfg).out_hidden;
@@ -41,6 +41,7 @@ inline vision::Capabilities expected_sidecar_capabilities(const std::string& sna
   c.temporal_patch = cfg.temporal_patch;
   c.model_id = vision::snapshot_identity(snapshot);
   c.processor_id = vision::processor_identity(cfg);
+  c.placement = host_weights ? "host" : "gpu";
   return c;
 }
 
@@ -79,6 +80,9 @@ inline void check_sidecar_handshake(const vision::Handshake& actual, const visio
     refuse("loaded a different model snapshot");
   if (actual.encoder.processor_id != expected.processor_id)
     refuse("uses a different image processor or pixel bounds");
+  if (actual.encoder.placement != expected.placement)
+    refuse("holds its tower's weights in " + actual.encoder.placement + " memory; expected " + expected.placement +
+           " (--vision-placement)");
 }
 
 class SidecarVisionSide : public server::VisionIface {

@@ -243,6 +243,7 @@ void VisionDaemon::serve(const std::shared_ptr<Shared>& shared, int fd) {
   if (caps.temporal_patch != 0) hello["encoder"]["temporal_patch"] = caps.temporal_patch;
   if (!caps.model_id.empty()) hello["encoder"]["model_id"] = caps.model_id;
   if (!caps.processor_id.empty()) hello["encoder"]["processor_id"] = caps.processor_id;
+  hello["encoder"]["placement"] = caps.placement;
   bool greeted = false;
   bool lookup_enabled = false;
   Frame f;

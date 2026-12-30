@@ -28,9 +28,13 @@ Three things follow from the separation, none of them available in-process:
 
 ```
 b70-serve <model> --vision on --vision-sidecar on        # the server starts and owns the daemon
-b70-visiond --socket /run/iais/vision.sock --model <release> [--device N] [--max-pixels N] [--min-pixels N] [--fake]
+b70-visiond --socket /run/iais/vision.sock --model <release> [--device N] [--max-pixels N] [--min-pixels N] [--vision-placement gpu|host] [--fake]
 b70-serve <model> --vision on --vision-sidecar /run/iais/vision.sock   # or connect to a daemon someone else started
 ```
+
+`--vision-placement host` puts the tower's weights in the daemon's host memory instead of on its card (its scratch
+stays on the card); the server's plan keeps only the scratch off its own card 0, and the handshake's `encoder.placement`
+must agree, so a daemon started with the other placement is refused at startup.
 
 The sidecar serves the Qwen family's tower (Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next). Inkling 2 Mini's
 and Muse Glimmer 1.5's towers load in `b70-serve` itself with `--vision on`: with one of those models
@@ -85,7 +89,8 @@ whose permissions deny the asking - is refused by name, never replaced.
 
 ### The memory plan
 
-The plan keeps the tower's weights and scratch free on the server's card 0 wherever the daemon sits.
+The plan keeps the tower's weights and scratch free on the server's card 0 wherever the daemon sits, except under
+`--vision-placement host`, where it keeps only the scratch and the daemon holds the weights in its own host memory.
 The figure comes from the config alone and is what the daemon allocates. With the daemon on card 0
 the two fit together. With `--vision-device N` or an external daemon on a card the server does not
 use, card 0 has a slightly smaller KV cache than it could. A card other than card 0 that the server
@@ -116,7 +121,7 @@ intermediate frame buffer or per-word conversion loop.
 | kind | direction | payload |
 |---|---|---|
 | `kHelloReq` | client -> | `{protocol, digest_lookup?}` |
-| `kHelloRes` | <- daemon | `{protocol, digest_lookup?, device: {index, name, vram_bytes}, encoder: {name, hidden, merge, max_tokens, patch?, temporal_patch?, model_id?, processor_id?}}` |
+| `kHelloRes` | <- daemon | `{protocol, digest_lookup?, device: {index, name, vram_bytes}, encoder: {name, hidden, merge, max_tokens, patch?, temporal_patch?, model_id?, processor_id?, placement}}` |
 | `kEncodeReq` | client -> | `{min_pixels, max_pixels}`; the image bytes follow in a `kBodyReq` frame of the same sequence |
 | `kBodyReq` | client -> | the encoded image (JPEG, PNG - whatever the decoder accepts) |
 | `kEncodeRes` | <- daemon | `{digest, grid_t, grid_h, grid_w, tokens, hidden, cache_hit, decode_s, tower_s}`, or `{error, no_memory?}` naming why this image was refused |

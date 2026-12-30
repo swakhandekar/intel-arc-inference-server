@@ -239,6 +239,10 @@ struct Flags {
                       "checkpoint's own tower; P: another checkpoint's tower and image processor, a directory\n"
                       "or HF repo id (the model's release).")]]
   std::string vision = "off";   // (cli/vision_side.h)
+  [[=Help("gpu|host", "where the Qwen family's vision tower weights live: gpu on card 0 (the default), or host in\n"
+                      "host memory, still read by the card's kernels - the tower's scratch stays on card 0, and\n"
+                      "the freed VRAM goes to the context. Inkling 2 Mini and Muse Glimmer 1.5 take no host.")]]
+  Arg<cli::VisionPlacement> vision_placement{cli::VisionPlacement::Gpu};
   [[=Help("N", "the largest image, pixels: a larger one is scaled down to it as the image\n"
                "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it. Inkling\n"
                "2 Mini's processor never rescales (40 x 40 pixel tiles), so there a larger image is refused.")]]
@@ -528,6 +532,8 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
   if (!f.vision_sidecar.empty())
     throw std::runtime_error("--vision-sidecar: the sidecar serves the Qwen family's tower; Muse Glimmer 1.5's vision "
                              "stays in this process - drop --vision-sidecar");
+  if (cli::vision_placement_host(f.vision_placement.value))
+    throw std::runtime_error("--vision-placement host: Muse Glimmer 1.5's vision tower lives on the card; drop --vision-placement host");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Muse Glimmer 1.5 is a dense model kept on the card; drop the flag");
   if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One && f.parallel != cli::Parallel::Tp)
@@ -739,6 +745,8 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   if (!f.vision_sidecar.empty())
     throw std::runtime_error("--vision-sidecar: the sidecar serves the Qwen family's tower; Inkling 2 Mini's vision "
                              "stays in this process - drop --vision-sidecar");
+  if (cli::vision_placement_host(f.vision_placement.value))
+    throw std::runtime_error("--vision-placement host: Inkling 2 Mini's vision tower lives on the card; drop --vision-placement host");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Inkling 2 Mini keeps every expert on the card; drop the flag");
   const runtime::PrefillBackend backend = f.prefill_backend.value;
@@ -1321,7 +1329,7 @@ VisionHeld attach_vision(server::Options& options, l0::Context& card0, const std
                                " answers with the stand-in encoder: start it with --model the release whose " +
                                "tower to load (or let --vision-sidecar on start it beside this server)");
     const vision::ProcessorConfig cfg = cli::VisionSide::config(v.dir, v.max_pixels, v.min_pixels);
-    const vision::Capabilities expected = cli::expected_sidecar_capabilities(v.dir, cfg);
+    const vision::Capabilities expected = cli::expected_sidecar_capabilities(v.dir, cfg, v.host_weights);
     cli::check_sidecar_handshake(h, expected, g_sidecar->socket());
     options.vision = std::make_shared<cli::SidecarVisionSide>(*g_sidecar, pad, cfg, h);
     std::print(stderr,
@@ -1331,12 +1339,19 @@ VisionHeld attach_vision(server::Options& options, l0::Context& card0, const std
                v.dir.c_str());
     return {options};
   }
-  auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels);
+  auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels, v.host_weights);
   const uint32_t tokens = cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge());
-  std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
-             "({:d} tokens at most), from {}\n", double(side->device_bytes()) / 1e9,
-             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-             side->processor().min_pixels, side->processor().max_pixels, tokens, v.dir.c_str());
+  if (side->host_weights_bytes() != 0)
+    std::print(stderr, "vision: the tower's weights ({:.2f} GB) in host memory, its scratch ({:.2f} GB) on card 0, in "
+               "{:.0f} ms; images from {:d} to {:d} pixels ({:d} tokens at most), from {}\n",
+               double(side->host_weights_bytes()) / 1e9, double(side->device_bytes()) / 1e9,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+               side->processor().min_pixels, side->processor().max_pixels, tokens, v.dir.c_str());
+  else
+    std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
+               "({:d} tokens at most), from {}\n", double(side->device_bytes()) / 1e9,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+               side->processor().min_pixels, side->processor().max_pixels, tokens, v.dir.c_str());
   cli::warn_without_webp();
   options.vision = std::move(side);
   return {options};
@@ -1470,7 +1485,8 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
   }
   // the tower on pair 0's first card (settle kept its bytes off device 0 of each pair: the pairs load alike)
   const VisionHeld vision_held = attach_vision(options, root, a.snapshot_dir,
-                                               QwenVision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0});
+                                               QwenVision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0, 0,
+                                                          a.host_weights});
   E& e0 = *engines[0];
   const uint32_t per = e0.seqs();
   if (tokenizer.vocab_used() != e0.model().desc.vocab_used)
@@ -1644,7 +1660,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
   }
   // --vision: the tower on card 0 (attach_vision)
-  const QwenVision vision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0};
+  const QwenVision vision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0, 0, a.host_weights};
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
     disk_namespace_tp(options);
     runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
@@ -2370,6 +2386,8 @@ int run(int argc, char** argv) {
   cli::refuse_dropped_model(path);
   if (!f.vision_sidecar.empty() && f.vision == "off")
     throw std::runtime_error("--vision-sidecar requires --vision on|RELEASE");
+  if (f.vision_placement.given && f.vision == "off")
+    throw std::runtime_error("--vision-placement places the vision tower's weights, and the tower is off: add --vision on");
   // The compiled device binaries: the compiled-in directory (the Docker image, a build tree) or, in an extracted
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();
@@ -2458,6 +2476,8 @@ int run(int argc, char** argv) {
   if (d1 && f.request_timeout != 0)
     throw std::runtime_error("--request-timeout: d1-Omni-2B and d1-2B answer each request in one pass, with no partial "
                              "output to end early on; drop the flag");
+  if (d1 && cli::vision_placement_host(f.vision_placement.value))
+    throw std::runtime_error("--vision-placement host: d1-Omni-2B and d1-2B answer on text ids and read no images; drop the --vision flags");
   if (d1 && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given || !f.vision_sidecar.empty()))
     throw std::runtime_error("--vision: d1-Omni-2B and d1-2B answer on text ids and read no images; drop the --vision "
                              "flags");
@@ -2685,6 +2705,12 @@ int run(int argc, char** argv) {
     if (!options.prefix_disk.dir.empty())
       options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
                                                                    f.vision_min_pixels.value);
+    // --vision-placement host: the weights live in this process's host memory (a sidecar's daemon
+    // checks its own, when one takes the tower below). This is the early, fail-fast check; the
+    // VisionSide constructor re-checks at allocation time, after the engines have taken their host memory.
+    if (f.vision_sidecar.empty())
+      cli::VisionSide::check_host_room(vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value,
+                                       cli::vision_placement_host(f.vision_placement.value));
   }
   // The vision encoder's own process (docs/20-vision-sidecar.md), after --vision chose the release and
   // before any engine loads: a daemon that cannot seat (a --vision-device past the visible cards, a
@@ -2699,7 +2725,8 @@ int run(int argc, char** argv) {
     if (!vision_dir.empty())
       spec.extra_args = {"--model", vision_dir,
                          "--max-pixels", std::to_string(f.vision_max_pixels.value),
-                         "--min-pixels", std::to_string(f.vision_min_pixels.value)};
+                         "--min-pixels", std::to_string(f.vision_min_pixels.value),
+                         "--vision-placement", common::enum_name(f.vision_placement.value)};
     sidecar.emplace(vision::Sidecar::open(spec));
     const vision::Handshake h = sidecar->handshake();
     std::print(stderr, "b70-serve: vision sidecar on {}: card '{}' is its device {} ({:.1f} GB), encoder '{}' speaks protocol {}\n",
@@ -3001,19 +3028,29 @@ int run(int argc, char** argv) {
     qs.vision_dir = vision_dir;
     qs.vision_max_pixels = f.vision_max_pixels.value;
     qs.vision_min_pixels = f.vision_min_pixels.value;
+    qs.host_weights = cli::vision_placement_host(f.vision_placement.value);
     if (!qs.vision_dir.empty())
-      qa.vision_bytes = cli::VisionSide::planned_bytes(qs.vision_dir, qs.vision_max_pixels, qs.vision_min_pixels);
+      qa.vision_bytes = cli::VisionSide::planned_device_bytes(qs.vision_dir, qs.vision_max_pixels, qs.vision_min_pixels,
+                                                              qs.host_weights);
     cli::notice_int8_prefill(pp_backend, cli::qwen4exp::model_name(path));
     return serve_qwen4exp(qs, options, hardware, q4_files, explain_q4_auto);
   }
   // --vision on Qwen3.8: the tower's VRAM kept off card 0 by every plan below, then loaded beside the engine
   QwenVision qwen_vision{vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value, 0};
+  qwen_vision.host_weights = cli::vision_placement_host(f.vision_placement.value);
   if (!vision_dir.empty()) {
-    qwen_vision.bytes = cli::VisionSide::planned_bytes(vision_dir, qwen_vision.max_pixels, qwen_vision.min_pixels);
+    qwen_vision.bytes = cli::VisionSide::planned_device_bytes(vision_dir, qwen_vision.max_pixels, qwen_vision.min_pixels,
+                                                              qwen_vision.host_weights);
+    qwen_vision.host_bytes = cli::VisionSide::planned_host_bytes(vision_dir, qwen_vision.max_pixels,
+                                                                 qwen_vision.min_pixels, qwen_vision.host_weights);
     if (g_sidecar != nullptr)
-      std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower's weights and scratch - the sidecar's process "
-                 "allocates them, on this card unless --vision-device says otherwise; --vision off gives them back "
-                 "to the context\n", qwen_vision.bytes / 1e9);
+      std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower's {} - the sidecar's process allocates them, on "
+                 "this card unless --vision-device says otherwise; --vision off gives them back to the context\n",
+                 qwen_vision.bytes / 1e9, qwen_vision.host_weights ? "scratch" : "weights and scratch");
+    else if (qwen_vision.host_weights)
+      std::print(stderr, "vision: the tower's weights ({:.3f} GB) live in host memory, its scratch ({:.3f} GB) on "
+                 "card 0 beside the context; --vision off gives both back to the context\n",
+                 qwen_vision.host_bytes / 1e9, qwen_vision.bytes / 1e9);
     else
       std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower beside the context; --vision off gives it back to "
                  "the context, --vision-max-pixels N shrinks the tower's scratch\n", qwen_vision.bytes / 1e9);
