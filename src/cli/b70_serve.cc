@@ -2143,7 +2143,6 @@ int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, se
     TpServe each = a;
     each.max_num_seqs = cli::per_pair_requests(a.max_num_seqs, uint32_t(ctx.size()));
     each.vision.bytes = cli::tower_bytes_on(i, a.vision.bytes);   // pair 0's first card's: the others plan the text
-    each.vision.host_bytes = cli::tower_bytes_on(i, a.vision.host_bytes);
     std::print(stderr, "pair {:d} (cards {:d} and {:d}): ", i, pairs[i][0], pairs[i][1]);
     built.push_back(std::make_unique<cli::TpPair>(*ctx[i][0], *ctx[i][1], each, tokenizer.vocab_used(), hooked,
                                                   "pair " + std::to_string(i) + ": "));
@@ -2707,7 +2706,8 @@ int run(int argc, char** argv) {
       options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
                                                                    f.vision_min_pixels.value);
     // --vision-placement host: the weights live in this process's host memory (a sidecar's daemon
-    // checks its own, when one takes the tower below).
+    // checks its own, when one takes the tower below). This is the early, fail-fast check; the
+    // VisionSide constructor re-checks at allocation time, after the engines have taken their host memory.
     if (f.vision_sidecar.empty())
       cli::VisionSide::check_host_room(vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value,
                                        cli::vision_placement_host(f.vision_placement.value));

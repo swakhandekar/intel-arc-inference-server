@@ -24,7 +24,7 @@ namespace {
 
 void usage() {
   std::print(stderr,
-             "usage: b70-visiond --socket PATH [--device N] [--model DIR] [--max-pixels N] [--min-pixels N] [--fake]\n"
+             "usage: b70-visiond --socket PATH [--device N] [--model DIR] [--max-pixels N] [--min-pixels N] [--vision-placement gpu|host] [--fake]\n"
              "  --socket PATH  the Unix socket b70-serve connects to (required)\n"
              "  --device N     the Level Zero GPU to hold, in this process's own view of the cards\n"
              "                 (default 0; independent of the text process's device, and of its\n"
@@ -37,7 +37,8 @@ void usage() {
              "  --min-pixels N the smallest image scaled up to - b70-serve's --vision-min-pixels\n"
              "                 (default: the checkpoint's own)\n"
              "  --vision-placement gpu|host  the tower's weights on the card (default) or in host\n"
-             "                 memory, still read by the card's kernels (b70-serve's --vision-placement)\n"
+             "                 memory, still read by the card's kernels (b70-serve's --vision-placement;\n"
+              "                 --fake refuses host)\n"
              "  --lifeline FD  the read end of a pipe the daemon ends with: b70-serve passes one to the daemon it\n"
              "                 starts, whose write end closes when the server ends, however it ends\n"
              "  --fake         no Level Zero at all: handshake and encodes answered by the stand-in\n");
@@ -105,6 +106,9 @@ int main(int argc, char** argv) {
     if (o.socket_path.empty()) throw std::runtime_error("--socket PATH is required (the socket b70-serve connects to)");
     if (o.fake && !o.model.empty())
       throw std::runtime_error("--fake answers with the stand-in encoder and never reads --model: drop one of the two");
+    if (o.fake && o.host_weights)
+      throw std::runtime_error("--fake cannot use --vision-placement host: the stand-in encoder holds no tower weights; "
+                               "drop one of the two");
 
     if (!o.fake && !o.model.empty()) {
       // The tower loaded here is the Qwen family's. Muse Glimmer 1.5's is another one, which b70-serve loads itself:

@@ -2763,6 +2763,39 @@ int main(int argc, char** argv) {
                 served.refused_without, served.unbuilt);
     CHECK(served.moved > 0 && refused > 0 && flag_cases > 0);
   }
+  // --- 18b. --vision-placement host: only the scratch comes off device 0 -------------------------------------
+  // The same tower as §18 at the default and largest --vision-max-pixels, with the weights in host memory:
+  // DecodeArgs::vision_bytes is the scratch alone (b70_serve.cc's planned_device_bytes(..., host)), and
+  // settle fits beside less_vision(caps, scratch): the whole model, one card and tp, l0 / l0-int8, kv bf16 /
+  // int8, 1 / 2 / 4 requests (1 one card), --max-len auto and 65536, MTP.
+  {
+    runtime::vision::VisionDesc vd;
+    vd.out_hidden = ours.hidden;
+    const size_t weights = runtime::vision::weight_bytes(vd);
+    CliTower host_tower;
+    for (const uint32_t px : {4194304u, 16777216u}) {
+      const size_t scratch = runtime::vision::scratch_bytes(vd, px / (vd.patch * vd.patch));
+      CHECK(scratch < weights && scratch < weights + scratch);
+      const std::array<size_t, model::kQ4TpCards> vcaps = runtime::less_vision(caps, scratch);
+      CHECK_EQ(vcaps[0], caps[0] - scratch);
+      CHECK_EQ(vcaps[1], caps[1]);
+      for (const bool tp : {false, true})
+        for (const bool pf_int8 : {false, true})
+          for (const bool kv8 : {false, true})
+            for (const uint32_t n : {1u, 2u, 4u}) {
+              if (!tp && n != 1) continue;
+              Qwen4ExpDesc d = ours;
+              d.pf_int8 = pf_int8;
+              d.kv8 = kv8;
+              d.seqs = n;
+              for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 65536}})
+                cli_tower(host_tower, d, tp, false, len, true, nullptr, scratch, snapshot);
+            }
+    }
+    CHECK_EQ(host_tower.plans, size_t(64));
+    std::printf("Flash-Next with the vision tower's weights in host memory (scratch alone off device 0 at 4194304 "
+                "and 16777216 pixels, weights %zu B): %zu settle plans fit\n", weights, host_tower.plans);
+  }
   // --- 19. Several requests' prompt runs in one tp call: the passes cut on the 64-position grid -----------------------
   {
     // every part on the grid (or at its run's end), each run covered in order, each pass filled from row 0

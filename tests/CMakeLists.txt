@@ -7155,6 +7155,14 @@ printf '%s\n' "$out" >&2
 ]==] visiond_reject_muse $<TARGET_FILE:b70-visiond> ${CMAKE_CURRENT_BINARY_DIR}/visiond_reject_muse.sock
   ${CMAKE_CURRENT_SOURCE_DIR}/model/muse15)
 set_tests_properties(visiond_reject_muse PROPERTIES LABELS "muse;host" TIMEOUT 60)
+# --fake with --vision-placement host: the stand-in holds no tower weights, so the flag is refused, not ignored
+add_test(NAME visiond_reject_fake_host COMMAND sh -c [==[
+out=$("$1" --socket "$2" --fake --vision-placement host 2>&1)
+rc=$?
+printf '%s\n' "$out" >&2
+[ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -qF -- "--fake cannot use --vision-placement host"
+]==] visiond_reject_fake_host $<TARGET_FILE:b70-visiond> ${CMAKE_CURRENT_BINARY_DIR}/visiond_reject_fake_host.sock)
+set_tests_properties(visiond_reject_fake_host PROPERTIES LABELS "vision;host" TIMEOUT 60)
 
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
@@ -7393,6 +7401,9 @@ endif()
 list(APPEND B70_HOST_TESTS audio_decode_test hostile_audio_test log_mel_test)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)
+  if(NOT TEST ${t})   # b70-serve's refusals exist only with the tokenizer (b70-serve target)
+    continue()
+  endif()
   get_test_property(${t} LABELS labels)
   if(NOT labels)
     set(labels)
@@ -7405,7 +7416,10 @@ foreach(t IN LISTS B70_HOST_TESTS)
 endforeach()
 # What the tests named otherwise run: the cli_* tests drive the shipped binaries, template_<model>_test template_test,
 # dflash_sampled_slots_<part>_test dflash_sampled_slots_test.
-list(APPEND host_targets b70-decode b70-serve b70-visiond dflash_sampled_slots_test)
+list(APPEND host_targets b70-decode b70-visiond dflash_sampled_slots_test)
+if(TARGET b70-serve)
+  list(APPEND host_targets b70-serve)
+endif()
 if(TARGET template_test)
   list(APPEND host_targets template_test)
 endif()

@@ -116,6 +116,18 @@ inline HostMemory host_memory(uint64_t ours = 0, const std::string& proc = "/pro
   return m;
 }
 
+// Refuse --vision-placement host before the weights are allocated when what is free cannot hold them and
+// still keep kHostKept free for the rest of the process. Unknown memory (no MemAvailable) passes, as before.
+inline void check_host_room(size_t weights, const HostMemory& m = host_memory()) {
+  if (!m.known) return;
+  if (m.available < weights + kHostKept)
+    throw std::runtime_error("--vision-placement host: the vision tower's weights take " +
+                             std::format("{:.2f}", double(weights) / 1e9) + " GB of host memory, " +
+                             std::format("{:.2f}", double(m.available) / 1e9) +
+                             " GB is available, and " + std::format("{:.2f}", double(kHostKept) / 1e9) +
+                             " GB should stay free; free host memory or drop --vision-placement host");
+}
+
 inline HostSwap host_swap(const std::string& proc = "/proc") {
   const std::string text = detail::text_of(proc + "/vmstat");
   const uint64_t pages = detail::value_of(text, "pswpin").value_or(0) + detail::value_of(text, "pswpout").value_or(0);

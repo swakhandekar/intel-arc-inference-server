@@ -121,6 +121,16 @@ int main(int argc, char** argv) {
       CHECK_EQ(VisionSide::planned_host_bytes(host_dir.string() + "/", px), size_t(0));
     }
     VisionSide::check_host_room(host_dir.string() + "/", kMax, 0, false);   // gpu: no check
+    // the host-room bar: the weights plus kHostKept kept free, not the weights alone
+    const size_t weights = runtime::vision::weight_bytes(desc);
+    const auto room = [&](uint64_t available, bool known) {
+      return common::HostMemory{.available = available, .known = known};
+    };
+    expect_refusal([&] { common::check_host_room(weights, room(weights + common::kHostKept - 1, true)); },
+                   "--vision-placement host");
+    expect_refusal([&] { common::check_host_room(weights, room(weights + 1, true)); }, "--vision-placement host");
+    common::check_host_room(weights, room(weights + common::kHostKept, true));   // exactly the bar passes
+    common::check_host_room(weights, room(0, false));   // unknown memory passes
     std::filesystem::remove_all(host_dir);
   }
 
@@ -185,6 +195,8 @@ int main(int argc, char** argv) {
   different("max_tokens", "caps an image at 2048 tokens");
   different("model_id", "loaded a different model snapshot");
   different("processor_id", "uses a different image processor or pixel bounds");
+  expected.placement = "gpu";
+  different("placement", "holds its tower's weights in host memory; expected gpu (--vision-placement)");
   expected.placement = "host";
   actual.encoder = expected;
   actual.encoder.placement = "gpu";

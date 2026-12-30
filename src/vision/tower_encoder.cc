@@ -51,19 +51,12 @@ class TowerEncoder : public Encoder {
   TowerEncoder(l0::Context& ctx, const std::string& snapshot_dir, uint32_t max_pixels, uint32_t min_pixels,
                bool host_weights = false)
       : cfg_(configure(processor_config(snapshot_dir), max_pixels, min_pixels)),
-        desc_(checked_desc(snapshot_dir, cfg_)),
-        tower_(ctx, snapshot_dir, desc_, cfg_.max_pixels / (cfg_.patch * cfg_.patch), host_weights) {
-    // --vision-placement host needs host memory for the weights, in this process: refuse here, not at
-    // the first encode, when it cannot hold them (VisionSide::check_host_room's in-process twin).
-    if (host_weights) {
-      const size_t weights = runtime::vision::weight_bytes(desc_);
-      const common::HostMemory m = common::host_memory();
-      if (m.known && m.available < weights)
-        throw std::runtime_error("--vision-placement host: the vision tower's weights take " +
-                                 std::format("{:.2f}", double(weights) / 1e9) + " GB of host memory, " +
-                                 std::format("{:.2f}", double(m.available) / 1e9) + " GB is available; free host "
-                                 "memory or drop --vision-placement host");
-    }
+        desc_(checked_desc(snapshot_dir, cfg_)) {
+    // --vision-placement host needs host memory for the weights, in this process: refuse before the tower
+    // allocates them, not after (the same common::check_host_room cli::VisionSide runs).
+    if (host_weights) common::check_host_room(runtime::vision::weight_bytes(desc_));
+    tower_ = std::make_unique<runtime::vision::VisionTower>(ctx, snapshot_dir, desc_,
+                                                            cfg_.max_pixels / (cfg_.patch * cfg_.patch), host_weights);
     caps_.name = "qwen-vit";
     caps_.hidden = desc_.out_hidden;
     caps_.merge = cfg_.merge;
@@ -112,17 +105,17 @@ class TowerEncoder : public Encoder {
     const double decode_s = seconds(t_decode);
     // The scale-up rounds each side up to the patch grid, so an image may come out a little over
     // max_pixels when the two bounds are close; the tower's scratch is the line it may not cross.
-    if (uint64_t(p.grid_t) * p.grid_h * p.grid_w > tower_.max_patches())
+    if (uint64_t(p.grid_t) * p.grid_h * p.grid_w > tower_->max_patches())
       throw std::invalid_argument("the image is sized to " + std::to_string(p.grid_h * c.patch) + " x " +
                                   std::to_string(p.grid_w * c.patch) + " pixels, over this daemon's largest image, " +
                                   std::to_string(cfg_.max_pixels) + " pixels: send a smaller image or lower " +
                                   "--vision-min-pixels");
     auto features = std::make_shared<std::vector<uint16_t>>(size_t(p.tokens(c.merge)) * desc_.out_hidden);
     const auto t_tower = std::chrono::steady_clock::now();
-    tower_.encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features->data());
+    tower_->encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features->data());
     const double tower_s = seconds(t_tower);
     std::print(stderr, "vision: an image of {:d} x {:d} patches, {:d} tokens, encoded in {:.1f} ms\n", p.grid_h,
-               p.grid_w, p.tokens(c.merge), tower_.last_ms());
+               p.grid_w, p.tokens(c.merge), tower_->last_ms());
 
     DaemonEncodeResult r;
     r.grid_t = p.grid_t;
@@ -176,7 +169,7 @@ class TowerEncoder : public Encoder {
 
   ProcessorConfig cfg_;
   runtime::vision::VisionDesc desc_;
-  runtime::vision::VisionTower tower_;
+  std::unique_ptr<runtime::vision::VisionTower> tower_;
   Capabilities caps_;
   std::list<Kept> kept_;  // most recently used first
   size_t bytes_ = 0;
